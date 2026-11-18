@@ -622,15 +622,15 @@ def source_safe(c):
 def menus(c):
     result = c.invoke('show_menu')
     output = c.operation_output(result)
-    for number in range(1, 14):
+    for number in range(0, 16):
         c.require(re.search(r'(?m)^\s*' + str(number) + r'(?:[.)、）]|[ \t])', output) is not None, 'main menu is missing option ' + str(number))
     c.require('证书' in output and '编辑' in output, 'main menu must name certificate management and editing')
     # Both new dispatches are executed in actual script processes, bounded by EOF.
-    view = c.execute(['bash', c.product], '12\n')
-    c.require(view.returncode == 0 and '无效选项' not in view.stdout, 'menu option 12 did not dispatch/return safely at EOF')
-    edit = c.execute(['bash', c.product], '13\n')
-    c.require(edit.returncode == 0 and (c.root / 'editor-trace.txt').exists(), 'menu option 13 did not invoke the candidate editor')
-    c.require(c.config.read_bytes() == (c.root / 'candidate.caddy').read_bytes(), 'menu option 13 did not apply edited candidate')
+    view = c.execute(['bash', c.product], '5\n')
+    c.require(view.returncode == 0 and '无效选项' not in view.stdout and '没有选项' not in view.stdout, 'menu option 5 did not dispatch/return safely at EOF')
+    edit = c.execute(['bash', c.product], '9\n')
+    c.require(edit.returncode == 0 and (c.root / 'editor-trace.txt').exists(), 'menu option 9 did not invoke the candidate editor')
+    c.require(c.config.read_bytes() == (c.root / 'candidate.caddy').read_bytes(), 'menu option 9 did not apply edited candidate')
     c.require(c.registry.read_bytes() == c.original_registry, 'menu editing changed old registry')
 
 
@@ -1341,12 +1341,18 @@ def imported_storage(c, nested, management_missing):
     c.env.pop(var, None)
     child = c.service_process(extra={var: str(expected), 'UNRELATED_IMPORT_PRIVATE_ENV': sentinel})
     # Parse NUL records locally; do not print or serialize the environment body.
-    records = Path('/proc/' + str(child.pid) + '/environ').read_bytes().split(b'\0')
-    selected = {}
-    for entry in records:
-        key, sep, value = entry.partition(b'=')
-        if sep and key.decode(errors='replace') in [var, 'HOME', 'XDG_DATA_HOME']:
-            selected[key.decode()] = value.decode()
+    # Popen may return before the child has exec'd; until then /proc shows the parent's env.
+    deadline = time.monotonic() + 2
+    while True:
+        records = Path('/proc/' + str(child.pid) + '/environ').read_bytes().split(b'\0')
+        selected = {}
+        for entry in records:
+            key, sep, value = entry.partition(b'=')
+            if sep and key.decode(errors='replace') in [var, 'HOME', 'XDG_DATA_HOME']:
+                selected[key.decode()] = value.decode()
+        if selected.get(var) == str(expected) or time.monotonic() > deadline:
+            break
+        time.sleep(0.02)
     if selected.get(var) != str(expected):
         raise RuntimeError('actual /proc service environment fixture absent')
     imported = c.root / 'storage.inc'

@@ -136,7 +136,7 @@ if [ "${UPD_CONCURRENT_CHANGE:-0}" = 1 ]; then printf '\n# external modification
         ctl.write_text('#!/bin/bash\nif [ "$1" = is-active ] && [ "$2" = caddy ]; then echo inactive; exit 3; fi\nprintf "%s\\n" "$*" >> "$UPD_ROOT/forbidden.trace"\nexit 90\n');ctl.chmod(0o700)
         p=run(root,source,env,data='0\n')
         assert p.returncode==0 and '脚本版本：'+version in p.stdout and not (root/'curl.trace').exists()
-        p=run(root,source,env,data='14\ny\n')
+        p=run(root,source,env,data='13\ny\n')
         assert p.returncode==0 and '更新成功' in p.stdout and p.stdout.count('Caddy 一键部署与管理')==1
         assert source.read_bytes()==remote.read_bytes() and not (root/'candidate-executed').exists()
     case('main-menu-is-offline-and-update-finishes-old-process',menu_update)

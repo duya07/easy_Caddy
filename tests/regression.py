@@ -260,7 +260,7 @@ class Suite:
         for name, interior in interiors.items():
             case = Case(self, 'caddy', 'R1-'+name)
             expected = case.caddy_site(interior)
-            case.invoke('delete_reverse_proxy', stdin='1\n')
+            case.invoke('delete_reverse_proxy', stdin='1\ny\n')
             def check(rc, unchanged, trace, valid, output, c=case, expected=expected):
                 return rc == 0 and c.config.read_bytes() == expected and c.registry.read_bytes() == b'' and valid and validated_before_service('caddy', trace), 'delete exactly target block; retain outside bytes; validate candidate before service'
             case.run(check)
@@ -269,7 +269,7 @@ class Suite:
         for name, header, crlf in headers:
             case = Case(self, 'caddy', 'R5-'+name)
             expected = case.caddy_site(header=header, crlf=crlf)
-            case.invoke('delete_reverse_proxy', stdin='1\n')
+            case.invoke('delete_reverse_proxy', stdin='1\ny\n')
             def check(rc, unchanged, trace, valid, output, c=case, expected=expected, shared=name == 'shared-addresses'):
                 if shared or rc != 0:
                     return reject_check(True)(rc, unchanged, trace, valid, output)
@@ -292,7 +292,7 @@ class Suite:
                 case.fault = 'reload' if fault == 'reload' else 'commit'
                 case.fault_dest = case.registry if fault == 'registry-commit' else case.config
                 if operation == 'delete':
-                    case.invoke('delete_reverse_proxy', stdin='1\n')
+                    case.invoke('delete_reverse_proxy', stdin='1\ny\n')
                 else:
                     case.invoke('apply_reverse_proxy', 'new.test', UPSTREAM)
                 def check(rc, unchanged, trace, valid, output, c=case):

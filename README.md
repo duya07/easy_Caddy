@@ -2,11 +2,11 @@
 
 # 🛡️ easy_Caddy
 
-**单文件 Bash 脚本：交互式安装、管理 Caddy 反向代理**
+**单文件 Bash 脚本：交互菜单 + `ecaddy` 命令，管理 Caddy 反向代理与 HTTPS 证书**
 
-证书申请与续签 · 复制同步 · 日志轮转 · 依赖账本 · 事务式配置编辑
+反代向导 · 证书申请 / 删除 / 续签 · 复制同步 · 日志轮转 · 依赖账本 · 事务式配置编辑
 
-[⚡ 快速开始](#-快速开始) · [📋 主菜单](#-主菜单) · [🔀 反向代理](#-反向代理菜单-3) · [🔐 证书同步](#-证书复制与同步菜单-12) · [✏️ 手动编辑](#️-手动编辑配置菜单-13) · [📦 依赖账本](#-依赖账本与卸载菜单-2--11) · [📜 日志轮转](#-日志与轮转菜单-8--9) · [⏪ 回退停止](#-回退与停止) · [🧪 开发测试](#-开发与测试) · [🌿 nginx 版](#-附带nginx-版easy_nginxsh)
+[⚡ 快速开始](#-快速开始) · [🧭 两个域名](#-先弄清两个地址) · [📋 主菜单](#-主菜单) · [⌨️ ecaddy 命令](#️-ecaddy-命令) · [🔀 反向代理](#-反向代理) · [🔐 证书](#-证书管理菜单-5) · [✏️ 手动编辑](#️-手动编辑-caddyfile菜单-9) · [📦 依赖](#-依赖账本与卸载菜单-11--15) · [📜 日志](#-日志与轮转菜单-8--12) · [⏪ 回退](#-回退与停止) · [🧪 测试](#-开发与测试)
 
 </div>
 
@@ -18,225 +18,282 @@
 curl -o easyCaddy.sh https://raw.githubusercontent.com/duya07/easy_Caddy/refs/heads/main/easyCaddy.sh && chmod +x easyCaddy.sh && sudo bash ./easyCaddy.sh
 ```
 
-源码仓库：[duya07/easy_Caddy](https://github.com/duya07/easy_Caddy)
+第一次以 root 运行后，脚本会把自己安装为 **`/usr/local/bin/ecaddy`**，以后直接：
+
+```bash
+sudo ecaddy                               # 打开交互菜单
+sudo ecaddy add app.example.com 3000      # 一条命令加反代
+ecaddy -h                                 # 查看全部命令
+```
+
+`ecaddy` 不占用、也不修改原本的 `caddy` 命令。
 
 | 项 | 说明 |
 | --- | --- |
 | 🐧 **系统** | Debian / Ubuntu（APT + systemd） |
-| 🔑 **权限** | 证书与配置编辑操作需 root 执行 |
-| 📄 **形态** | 只需下载这一个 `.sh` 文件；**使用脚本不需要 Python**（Python 仅用于开发回归测试） |
+| 🔑 **权限** | 除查看帮助和版本外都需要 root |
+| 📄 **形态** | 只有这一个 `.sh` 文件；**使用时不需要 Python**（Python 只用于开发测试） |
 
 > 仓库另附菜单风格相近的 nginx 版本（`easy_nginx.sh`，见[文末](#-附带nginx-版easy_nginxsh)）。
 
-## 📋 主菜单
+## 🧭 先弄清两个地址
 
-菜单按用途分组，输入编号执行。
+反向代理只涉及两个地址，脚本里的所有提示都用这两个名字：
 
-| 分组 | 编号 | 功能 |
-| --- | --- | --- |
-| **部署与代理** | `1` | 安装 Caddy（已安装则跳过） |
-| | `2` | 依赖检测与安装（仅安装缺失项） |
-| | `3` | 配置反向代理（二级菜单，见下） |
-| **服务运维** | `4` | 查看 Caddy 服务状态 |
-| | `5` | 查看当前反代配置（含上游状态） |
-| | `6` | 删除指定的反向代理 |
-| | `7` | 重启 Caddy 服务 |
-| | `8` | 日志查看（Caddy、证书同步、按域名） |
-| | `9` | 日志轮转设置 |
-| **维护** | `10` | 卸载 Caddy（删除配置） |
-| | `11` | 依赖卸载（默认仅本功能新增项） |
-| | `12` | 证书管理（申请 / 续签设置 / 状态 / 复制 / 日志） |
-| | `13` | 手动编辑 Caddy 配置（校验后事务应用） |
-| | `14` | 查看脚本版本、检查并更新脚本 |
-| | `0` | 退出 |
-
-> **交互行为**：菜单采用紧凑分组和语义配色，分组之间保留少量空白；40/80 列按宽度显示，长域名与路径不截断。交互终端会翻页清屏，结果保留到按回车返回；非交互输入/输出不清屏、不暂停，`source` 与 `--sync-certificates` 保持非交互；非 TTY、设置 `NO_COLOR`（含空值）或 `TERM=dumb` 时不输出颜色码，`TERM=dumb` 也不输出清屏控制码。
-
-## 🔄 脚本版本与更新（菜单 14）
-
-主菜单顶部显示脚本版本，当前发布版本为 **1.0.3**。平常启动、证书同步和后台任务都不会自动联网检查；需要时选择主菜单 `14`，会显示本地与线上版本，有新版才询问是否更新。
-
-```bash
-bash ./easyCaddy.sh --version       # 仅显示版本，不联网
-bash ./easyCaddy.sh --check-update  # 只检查，不替换文件
-sudo bash ./easyCaddy.sh --update   # 检查后询问，确认才更新
+```
+访问者浏览器 ──▶ https://你的域名 ──(Caddy)──▶ 后端
+                 app.example.com              127.0.0.1:3000
 ```
 
-- 更新源固定为本仓库 `main` 分支的 `easyCaddy.sh`。先下载到临时文件，检查脚本标识、唯一版本号及 Bash 语法，候选不会被 source 或直接执行；同版本不重复覆盖，本地版本更高时不降级。
-- 确认后在原脚本旁保存唯一备份 `easyCaddy.sh.backup.<旧版本>.<时间>.<随机后缀>`，保留属主、权限；检测到脚本被其他操作改动、下载失败或检查失败时不覆盖。替换使用同目录临时文件再原子改名；失败时原文件与备份保留。
-- 更新成功会退出当前会话，按提示重新运行。它只替换当前脚本，不改反代配置、证书、登记、依赖或正在运行的 Caddy 服务，也不会自动升级 Caddy 二进制。
-- 已安装的证书后台任务仍使用自己的旧版快照，不会被这次更新静默替换。需要刷新快照时，用新版脚本重新开启一次证书复制或保存续签设置；这会按现有功能更新快照。
-- 旧脚本尚无更新入口时，仍需先按“快速开始”下载一次带版本号的新脚本。下载和语法检查不等于数字签名验证；更新继续以本仓库发布内容为信任来源。
+| 名称 | 是什么 | 怎么填 |
+| --- | --- | --- |
+| **你的域名** | 访问者在浏览器里输入的地址；Caddy 自动为它申请 HTTPS 证书 | 只写域名：`app.example.com`。必须已解析（A/AAAA 记录）到这台服务器 |
+| **后端** | 真正提供内容的服务，也就是“被反代”的那一方 | 本机服务填端口 `3000`；其它机器填 `192.168.1.10:8080`；其它网站填 `https://example.org` |
 
-## 🔀 反向代理（菜单 3）
+填错位置时脚本会说明原因，不会悄悄猜，例如：
 
-二级菜单提供两种上游：
+- 在“你的域名”里写了端口 → “你的域名不需要带端口（Caddy 自动使用 80/443），后端端口在下一步填。”
+- 在“你的域名”里写了纯数字 → 提示这里填域名、端口在下一步。
+- `http://`、`https://` 前缀和末尾 `/` 会自动去掉；后端带路径（如 `https://example.org/app`）会被拒绝，因为 [Caddy 的 `reverse_proxy` 上游地址不能带路径](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#upstream-addresses)。
 
-1. **反代本地端口** — 域名 + 本地端口，上游为 `http://127.0.0.1:端口`
-2. **反代远程网址** — 域名 + 远程网址，上游为 `http(s)://目标网址`（必须带 `http://` / `https://` 前缀，不支持路径、查询串、锚点）
+## 📋 主菜单
 
-域名为单个主机名或 IP；IPv6 地址用方括号。
+```
+  Caddy ● 运行中   反代 2 个   脚本版本 1.1.0
 
-菜单 `5` 同时展示脚本登记项和当前 Caddyfile 中发现的反代。登记项保留原物理行号供菜单 `6` 删除；手工配置或 import 中发现的未登记项只读展示，不提供删除编号。配置解析失败会明确提示并返回失败，不会把不完整发现结果当成空列表。
+  反向代理
+     1  添加反向代理        你的域名 → 本机端口或其它网址
+     2  查看反向代理        列表与后端状态
+     3  修改反向代理        只换后端，证书不变
+     4  删除反向代理        可选保留或删除证书
 
-> **写入是事务式的**：添加与删除都先校验候选配置，再保存并 reload，失败报错并恢复原文件；删除保留目标站点外的内容，共享地址或边界不清的站点需手动处理。
+  证书
+     5  证书管理            申请 / 删除 / 续签 / 复制
+
+  Caddy 服务
+     6  服务状态
+     7  重启 Caddy
+     8  日志查看
+     9  手动编辑 Caddyfile  先校验再生效
+
+  安装与维护
+    10  安装 Caddy          官方 APT 源
+    11  依赖检测与安装
+    12  日志轮转设置
+    13  检查 / 更新脚本     不影响配置与证书
+    14  卸载 Caddy          删除配置
+    15  依赖卸载            默认只卸本脚本装的
+
+     0  退出
+```
+
+- 常用的反代操作放在最前面；危险操作（卸载）放在最后并标红，执行前需要输入 `yes` 确认。
+- 交互终端会翻页清屏，结果停留到按回车返回；非交互输入/输出不清屏、不暂停。非 TTY、设置了 `NO_COLOR` 或 `TERM=dumb` 时不输出颜色码。
+
+## ⌨️ ecaddy 命令
+
+完整说明以 `ecaddy -h` 和 `ecaddy <命令> -h` 为准，这里是速查：
+
+| 命令 | 作用 |
+| --- | --- |
+| `ecaddy` | 打开交互菜单 |
+| `ecaddy add <你的域名> <后端>` | 添加反代 |
+| `ecaddy edit <你的域名> <新后端>` | 只换后端，证书与续签设置不变 |
+| `ecaddy rm <你的域名> [--keep-cert\|--delete-cert] [-y]` | 删除反代，可保留或一起删除证书 |
+| `ecaddy ls` | 列出反代、仅证书域名、Caddyfile 里手写的反代 |
+| `ecaddy cert ls` | 证书列表（有效期、续签方式、复制状态） |
+| `ecaddy cert add <域名> [--days N\|--no-renew]` | 只申请证书，不配反代 |
+| `ecaddy cert rm <域名> [-y]` | 删除证书（申请错了或不再需要） |
+| `ecaddy cert renew <域名> --days N\|--off` | 修改自动续签 |
+| `ecaddy cert wait\|dir\|copy\|uncopy\|sync\|log\|info` | 等待签发、复制给其它程序、日志、技术详情 |
+| `ecaddy status` / `restart` / `reload` / `check` | 服务状态 / 重启 / 重新加载（不中断）/ 只校验 Caddyfile |
+| `ecaddy logs [-n 行数] [-f]` | Caddy 服务日志 |
+| `ecaddy caddyfile` | 用编辑器修改 Caddyfile（先校验再生效） |
+| `ecaddy install` / `update [--check]` / `version` | 安装 Caddy / 更新脚本 / 版本 |
+
+```bash
+sudo ecaddy add app.example.com 3000                 # 本机 3000 端口
+sudo ecaddy add nas.example.com 192.168.1.10:5000    # 局域网另一台机器
+sudo ecaddy add mirror.example.com https://example.org
+sudo ecaddy edit app.example.com 3001
+sudo ecaddy rm old.example.com --delete-cert -y
+sudo ecaddy cert rm typo.exmaple.com
+```
+
+- **退出码**：`0` 成功；`1` 操作失败；`2` 命令或参数写错。适合写进脚本。
+- `-y` / `--yes` 跳过确认；`-h` 可以放在任何位置。
+- **安装规则**：以 root 运行脚本时，若 `/usr/local/bin/ecaddy` 不存在，或已有的是本项目更旧的版本，就复制过去；**同名的其它程序不会被覆盖**。后台证书任务的快照不会触发安装。
+- 旧参数继续可用：`--version`、`--check-update`、`--update`、`--sync-certificates [域名]`、`--certificate-maintenance`。
+
+## 🔀 反向代理
+
+### 添加（菜单 1 / `ecaddy add`）
+
+向导分两步：先填**你的域名**，再填**后端**；提交前显示“将要生效”的完整映射，例如 `https://app.example.com → http://127.0.0.1:3000`，并检查本机端口是否有服务在监听、DNS 是否已解析到本机（只提示，不阻止）。
+
+- 域名已经有反代 → 询问是否改成新后端（命令行会提示改用 `ecaddy edit`）。
+- 域名之前**单独申请过证书**（菜单 5 → 3 或 `ecaddy cert add`）→ 直接把那个“仅证书”站点改成反代，**沿用已有证书和续签设置**。旧版本在这种情况下会报“已存在域名”而无法添加。
+- 域名是 Caddyfile 里手写的站点 → 拒绝改动，请用菜单 9 手动编辑。
+- 最后询问是否把证书另外复制一份给其它程序，默认不复制。
+
+### 查看 / 修改 / 删除（菜单 2 / 3 / 4）
+
+- **查看**：脚本添加的反代按编号列出（含后端是否在线）；只申请了证书的域名单独一栏；Caddyfile 里手写或 `import` 进来的反代只读展示。
+- **修改**：选编号或输入域名，只换后端；证书、续签设置、复制登记不变。
+- **删除**：如果这个域名设置过续签（即证书由本脚本管理），会询问：
+  - **保留证书**：站点变回“仅证书”状态，Caddy 继续续签，以后再加反代可直接用；
+  - **删除证书**：同 `ecaddy cert rm`，见下文。
+
+> **写入是事务式的**：先生成候选配置并 `caddy validate`，再保存并 `systemctl reload caddy`；失败时恢复原文件。删除只动目标站点，共享地址或边界不清的站点需手动处理。登记文件 `/root/caddy_reverse_proxies.txt`（每行 `域名 -> 后端`）格式与旧版兼容。
 
 <details>
-<summary>⚠️ <b>已知限制（展开阅读）</b></summary>
+<summary>⚠️ <b>已知限制（反代其它网站时）</b></summary>
 
-- 目标页面里写死的绝对链接、JS 里写死的域名不会被改写（Caddy 没有 nginx `sub_filter` 那类响应体改写能力），站内跳转或静态资源可能仍指向原站，页面不一定完全可用。
+- 目标页面里写死的绝对链接、JS 里写死的域名不会被改写（Caddy 没有 nginx `sub_filter` 那类响应体改写能力），站内跳转或静态资源可能仍指向原站。
 - 目标站点可能有 WAF / Cloudflare 反爬 / 地域限制，可能出现 403 或验证码。
-- 反代远程网址时，Caddy 会把请求的 Host 头改写为上游主机名（Caddy 2.11 起对 HTTPS 上游默认如此；脚本显式设置以兼容旧版，对 HTTP 上游则改变了原始 Host）。上游依赖原始域名路由或校验时需自行调整 Caddyfile。
+- 后端是其它网址时，脚本生成 `header_up Host {upstream_hostport}`，把 Host 改为后端主机名（[Caddy 文档 HTTPS 一节](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#https)建议的写法；Caddy 2.11 起对 HTTPS 上游默认如此）。后端依赖原始域名时需自行调整。
 
 </details>
 
-## 🔐 证书复制与同步（菜单 12）
+## 🔐 证书管理（菜单 5）
 
-菜单 12 将**申请证书、自动续签和复制副本**放在一起管理，三者的设置彼此独立。申请与续签交给 Caddy 原生完成，复制功能则把已经签发的证书导出到你选择的父目录；它不会靠删除证书来强制重新签发。
+给反代的域名 Caddy 会[自动申请和续签证书](https://caddyserver.com/docs/automatic-https)，一般不用手动处理。前提是：域名解析到本机、公网能访问本机的 80/443 端口、Caddy 数据目录可写。证书菜单用于“只要证书”“删掉申请错的证书”“改续签”“复制给其它程序”。
 
-| 编号 | 操作 |
-| --- | --- |
-| `1` | 查看证书与登记状态：是否已签发、起止日期、剩余天数、续签设置和实际复制结果 |
-| `2` | 设置或修改证书复制父目录，并预览完整文件路径 |
-| `3` | 立即同步已登记域名 |
-| `4` | 查看域名的原始日志 |
-| `5` / `6` | 登记现有域名开启复制 / 取消复制 |
-| `7` | 单独申请域名证书，无需先创建反代 |
-| `8` | 开启或关闭自动续签，设置到期前多少天开始续签 |
-| `9` | 查看技术详情：Caddy 存储位置、issuer 目录、证书/私钥路径和原始日期 |
-| `10` | 留在页面等待签发，自动刷新，随时返回菜单 |
+| 编号 | 操作 | 命令行 |
+| --- | --- | --- |
+| `1` | 证书列表：签发状态、起止日期、续签方式、复制结果；选编号看详情 | `ecaddy cert ls` |
+| `2` | 留在页面等待签发结果，每 3 秒刷新 | `ecaddy cert wait <域名>` |
+| `3` | 只申请证书，不配置反代 | `ecaddy cert add <域名>` |
+| `4` | **删除证书** | `ecaddy cert rm <域名>` |
+| `5` | 开启 / 关闭自动续签，设置到期前多少天续签 | `ecaddy cert renew` |
+| `6` | 设置复制目录 | `ecaddy cert dir <父目录>` |
+| `7` / `8` | 开启 / 取消某个域名的证书复制 | `ecaddy cert copy` / `uncopy` |
+| `9` | 立即复制一次 | `ecaddy cert sync [域名]` |
+| `10` | 查看域名的申请 / 复制记录 | `ecaddy cert log <域名>` |
+| `11` | 技术详情：Caddy 存储位置、issuer 目录、证书路径与原始日期 | `ecaddy cert info` |
 
-- 菜单 `12 → 1` 先列域名与状态摘要，输入编号后仅查看选中证书的详情；多个域名支持翻页，不再把所有证书明细一次铺满。
-- 默认页面使用自然语言显示状态，正常的配置解析提示不会反复混进页面；真实解析或校验失败仍显示原因，技术详情和日志入口保留。
-- 操作前展示相关目录、登记状态、已有证书或可查询域名；空数据明确提示，域名可选编号或直接输入。
-- 修改父目录只影响随后的同步，旧副本保留；仅设置目录不会复制全部证书，也不会安装任务。
-- 外部手工 `tls` 指令加载的证书不保证由自动存储发现。自动设置遇到手工 TLS、import、共享地址或全局 auto_https 自定义时会明确拒绝，不覆盖其意图。
+### 🗑️ 删除证书
+
+申请错了域名（比如拼错）时，用菜单 `5 → 4` 或 `ecaddy cert rm <域名>`。执行前会列出要清理的内容，确认后一起删除：
+
+1. Caddyfile 里“仅申请证书”的占位站点（Caddy 不再为它申请或续签）；
+2. 脚本保存的续签设置和固定证书副本（`easy-caddy-fixed/<域名>/`）；
+3. Caddy 存储里的证书文件：`<storage>/certificates/<issuer>/<域名>/`；
+4. 复制登记（已复制出去的文件保留不动）。
+
+注意：
+
+- 域名**还有反代在用**时，单删证书没有意义（Caddy 会立刻重新申请），脚本会询问是否连反代一起删。
+- 手写在 Caddyfile 里的站点不会被改动。
+- Caddy 在 reload 时会沿用内存里的证书，[只有重启进程才会清掉](https://caddy.community/t/renew-on-demand-tls-certificates-in-caddy/24550/4)；删除后如需彻底清掉，执行一次 `ecaddy restart`。
+- Let’s Encrypt 对[同一组域名 7 天内最多签发 5 张证书](https://letsencrypt.org/docs/rate-limits/)，撤销也不会恢复额度，不要反复删了重申。
 
 ### 🆕 单独申请与自动续签
 
-选择菜单 `12 → 7`，输入域名，选择首次签发后是否自动续签，以及是否复制证书。新域名会建立仅用于签发的 HTTPS 站点（其他请求返回 404）；已有可安全编辑的站点保留原响应内容和反代目标。域名解析和公网 80/443 验证需可用，脚本不会自动修改 DNS/防火墙；通配符、手工 DNS 验证及复杂 TLS 配置请使用手动编辑。
+菜单 `5 → 3` 或 `ecaddy cert add <域名>`：为新域名建立一个仅用于签发的 HTTPS 站点（其它请求返回 404），以后给这个域名加反代时会直接沿用。已有可安全编辑的站点保留原内容，只加续签设置。通配符、DNS 验证和复杂 TLS 配置请用菜单 9 手动编辑。
 
-- **开启续签**：填写提前 `1–365` 天（默认 30）。首次签发前先使用 Caddy 默认窗口；拿到证书后按其实际有效期换算为 `renewal_window_ratio`，后续证书有效期变化时重新换算。填写天数必须小于证书总有效期。CA 的 ARI 续签建议可能使续签更早，因此这是目标窗口，不承诺固定时刻。Caddy 服务及域名验证需保持可用。
-- **关闭续签**：已有证书立即切换为固定证书；首次尚未签发时先等待，后台任务拿到证书后切换。只有显示“已关闭”才表示切换已完成。固定副本保存在 Caddyfile 同目录下的 `easy-caddy-fixed/<域名>/.pair.*/`，不会随 Caddy 原存储清理而消失。之后不会因过期而自动重开申请；到期前需要手动重新开启续签。操作会保留备份，失败原因和恢复状态单独报告。
-- **兼容性**：实测 Caddy `2.11.7` 支持此 Caddyfile 续签窗口设置，`2.10.2` 不支持。脚本先检查解析器能力，不支持时说明原因并保留原配置，不自动升级。
-- **复制是独立选择**：关闭复制不等于关闭续签；取消复制不会删除现有文件，也不会改变站点原来的续签设置。不要将停止外部 timer 当作停止 Caddy 原生续签。
+- **开启续签**：提前 `1–365` 天（默认 30）。首次签发前使用 Caddy 默认窗口；拿到证书后按实际有效期换算成 [`renewal_window_ratio`](https://caddyserver.com/docs/caddyfile/directives/tls)，有效期变化时重新换算。CA 的 ARI 建议可能让续签更早，这是目标窗口，不承诺固定时刻。
+- **关闭续签**（`--no-renew` / `--off`）：已有证书立即改为固定证书；首次尚未签发时等后台任务拿到证书后再切换，显示“已关闭”才表示完成。固定副本保存在 Caddyfile 同目录的 `easy-caddy-fixed/<域名>/.pair.*/`。到期不会自动重开申请。
+- **兼容性**：实测 Caddy `2.11.7` 支持该续签窗口设置，`2.10.2` 不支持；脚本先检查，不支持时说明原因并保留原配置。
 
-### 🚪 开启方式
+### 📤 复制证书给其它程序
 
-添加本地或远程反代时，在域名和上游之后询问是否复制该域名证书：`y`/`yes` 开启，`n`/`no` 或空行不开启；也可在菜单 12 登记已有域名。
+例如复制目录设为 `/root/cert`，域名 `example.com` 的证书就在 `/root/cert/example.com/fullchain.pem` 与 `privkey.pem`（不要把域名再写进父目录）。
 
-- 选择「是」时复用已保存的全局父目录；尚未设置则当场输入绝对路径或 `~/`（支持空格，只展开当前用户的主目录，不执行 shell 表达式）。界面会展示 `<父目录>/<域名>/fullchain.pem` 与 `privkey.pem` 的完整路径。例如父目录填 `/root/cert`，域名 `example.com` 的证书就在 `/root/cert/example.com/`；不要再把域名填到父目录末尾。末尾已经是域名时会警示重复一层并再次确认。选择或目录输入遇到 EOF 会取消整个新增流程。
-- 只有反代校验、提交并 reload 成功后才保存目录和登记；反代失败不会提前开启复制。
-- 已登记域名重新选择「否」会在反代成功后取消该域名登记，其他域名继续同步；取消最后一个域名时 timer 可闲置保留（空登记 worker 直接返回 0，不扫描也不创建文件）。
-
-### ⏱️ 轮询机制
-
-首次成功开启后安装 root 拥有的 `/usr/local/lib/easy-caddy/easyCaddy.sh` 快照与 `easy-caddy-cert-sync.service`/`.timer`（`OnBootSec=1min`、`OnUnitActiveSec=1min`），退出管理脚本或重启机器仍继续检查签发/续期。
-
-实际签发时间由 Caddy/CA 决定；新证书可用后通常在下一次轮询同步，受调度、锁和写入影响。反代成功后导出或安装任务失败会单独报错，反代与登记保留，可手动重试。
-
-交互终端中可选择留在页面等待：每 3 秒检查一次，发现签发完成便提示并检查复制结果；输入 `r` 或 `0` 并回车可返回，等待两分钟后会询问是否继续。返回菜单后 Caddy 与已启用的后台任务继续运行。主菜单显示已登记域名的副本是否准备好，完整签发状态在菜单 12；非交互模式和 worker 不等待、不额外读取输入。
-
-开启独立申请/续签设置后，同一个分钟任务通过 `--certificate-maintenance` 应用待完成策略并同步副本；只有复制登记时继续使用 `--sync-certificates`。若任务启用失败会单独报错，不能把已保存设置当作后台任务已运行。
-
-### 🎯 证书选择规则
-
-- 每次只复制已登记域名中有效、SAN 匹配且公私钥匹配的 leaf/fullchain pair。
-- 多 issuer 先过滤坏候选，再按 notAfter → notBefore → 路径字节序选取（这不等于 Caddy 当前连接选中的证书）。
-- 内部 CA / staging 证书会显示 issuer，存在不代表公网信任。
-- 未签发会说明仍在等待，交互页面可选择继续等待；单次 CLI 同步保持立即返回，不在后台同步进程中等待 ACME。
-
-### 🛡️ 导出与覆盖保护
-
-- 导出保留原 PEM 链顺序，目标为 `<目的目录>/<域名>/fullchain.pem` 与 `privkey.pem`；新目录 `0700`、文件 `0600`，既有目录属性保留、不放宽私钥权限。
-- 同步先在同一文件系统暂存并重新验证整对证书/key，再替换域名目录（替换瞬间可能有极短的路径缺口）。
-- 坏证书、key 不匹配、过期、源轮换或写入失败时保留旧的正确副本并报错；旧目标损坏、半对、symlink、危险硬链接或不受 root 控制时拒绝覆盖。
-- 目的目录须为受控绝对路径，不得与 Caddy storage、配置、登记、worker 或系统单元重叠；路径中的 shell 符号按普通数据处理。
-- 原 storage、ACME 账户/CA 私钥不会被移动、删除、改权限或导出。
-
-### 📂 storage 目录定位
-
-运行中的 Caddy 按进程环境解析（Linux 默认 `$XDG_DATA_HOME/caddy`，未设置时 `$HOME/.local/share/caddy`；官方 systemd 服务通常是 `/var/lib/caddy/.local/share/caddy`）。global `storage file_system` 的 root 用 `caddy adapt` 的 JSON 解析，支持绝对路径和空格；运行中使用服务进程环境解析 Caddyfile 的 `{$VAR}` / `import`，也可解析 JSON root 里的 `{env.VAR}`。
+- 添加反代时可顺便开启；也可以用菜单 `5 → 7` 或 `ecaddy cert copy` 为已有域名开启。只有反代提交成功后才保存目录和登记。
+- 开启后安装 root 拥有的快照 `/usr/local/lib/easy-caddy/easyCaddy.sh` 与 `easy-caddy-cert-sync.service`/`.timer`（每分钟一次），证书签发或续签后自动更新副本；退出脚本、重启机器都不影响。
+- 取消复制不删除已复制的文件，也不改变续签设置；停止 timer 不等于停止 Caddy 自己的续签。
 
 <details>
-<summary>服务停止时的解析规则与明确拒绝的情况</summary>
+<summary>证书选择、覆盖保护与 storage 目录定位</summary>
 
-- 服务**停止**时：主配置含 `{$VAR}` 或 `import` 会因缺少可靠的服务环境而拒绝解析；其余配置可只读查找字面量绝对 root，或依据可信 unit `User`/环境推断默认目录。相对 root 需要运行进程的 cwd，停止态无法解析；推断默认目录时若存在 `EnvironmentFile`，也会明确拒绝猜测。
-- **明确拒绝**的情况：未解析的占位符、未知 storage module、TLS automation policy 的 storage 覆盖，以及无法可靠确定服务环境。解析失败会报错退出，不扫描猜测的目录。
+**证书选择**
+
+- 只复制已登记域名中有效、SAN 匹配且公私钥匹配的 leaf/fullchain。
+- 多个 issuer 时先过滤坏候选，再按 notAfter → notBefore → 路径字节序选取（不一定是 Caddy 当前连接选中的那张）。
+- 内部 CA / staging 证书会显示 issuer，存在不代表公网信任。
+
+**覆盖保护**
+
+- 保留原 PEM 链顺序；新目录 `0700`、文件 `0600`，既有目录属性保留、不放宽私钥权限。
+- 先在同一文件系统暂存并重新验证整对证书/key，再替换域名目录。
+- 坏证书、key 不匹配、过期、源轮换或写入失败时保留旧的正确副本并报错；旧目标损坏、半对、symlink、危险硬链接或不受 root 控制时拒绝覆盖。
+- 复制目录须为受控绝对路径，不得与 Caddy storage、配置、登记、worker 或系统单元重叠。
+- 复制功能不会移动、删除或导出 storage 里的 ACME 账户 / CA 私钥（只有“删除证书”会删除对应域名的证书目录）。
+
+**storage 目录定位**
+
+- 运行中的 Caddy 按进程环境解析（默认 `$XDG_DATA_HOME/caddy`，未设置时 `$HOME/.local/share/caddy`；官方 Debian 包的服务通常是 `/var/lib/caddy/.local/share/caddy`）。全局 `storage file_system` 的 root 用 `caddy adapt` 的 JSON 解析，支持服务进程环境里的 `{$VAR}` / `import` / `{env.VAR}`。
+- 服务停止时，主配置含 `{$VAR}` 或 `import` 会拒绝解析；相对 root、存在 `EnvironmentFile` 时也不猜测。
+- 未解析的占位符、未知 storage module、TLS automation policy 的 storage 覆盖都会明确报错，不扫描猜测的目录。
 
 </details>
 
 ### 🔧 手动同步与排障
 
-CLI 单次执行后退出，不进入菜单；指定域名须事先登记：
-
 ```bash
-sudo bash ./easyCaddy.sh --sync-certificates
-sudo bash ./easyCaddy.sh --sync-certificates example.com
+sudo ecaddy cert sync                     # 等同 --sync-certificates
+sudo ecaddy cert sync example.com
+sudo ecaddy logs -n 100                   # 证书申请失败的原因通常在这里
 sudo systemctl status easy-caddy-cert-sync.timer
 sudo journalctl -u easy-caddy-cert-sync.service -n 100 --no-pager
 ```
 
-登记与目录设置分别在 `/etc/easy-caddy/certificates/export-domains`（每行一个域名）与 `export-directory`（一行目录）：状态目录 `0700`、文件 `0600`，修改经 flock 串行化；同步记录写入 `sync.log`，菜单按域名最多显示最近 200 行，不含私钥正文。旧版 `/root/caddy_reverse_proxies.txt` 的 `domain -> upstream` 注册格式保持兼容。
+状态文件在 `/etc/easy-caddy/certificates/`：`export-directory`、`export-domains`、`automation/<域名>`、`sync.log`（目录 `0700`、文件 `0600`，修改经 flock 串行化）。后台任务每分钟检查一次，但“副本已是最新”“还在等待签发”这类状态没变化时不会重复写进 `sync.log`。
 
-## ✏️ 手动编辑配置（菜单 13）
+## ✏️ 手动编辑 Caddyfile（菜单 9）
 
-先在 Caddyfile 同目录创建唯一 `.manual-backup.<时间>.<随机后缀>` 备份，再在 `0700` 工作目录编辑候选；保存后先真实 `caddy validate`，再持配置锁核对原文件未被外部改动，通过后保持原 owner/mode 提交并 reload。
+`ecaddy caddyfile` 同效。先在 Caddyfile 同目录创建唯一 `.manual-backup.<时间>.<随机后缀>` 备份，在 `0700` 工作目录编辑候选；保存后先 `caddy validate`，再持配置锁核对原文件没被外部改动，通过后保持原 owner/mode 提交并 reload。
 
-- 编辑器取 `VISUAL` → `EDITOR` → 已安装的 nano/vi；允许 `vim -f` 一类简单 argv，拒绝需要 shell 引号、展开或拼接的值。未改内容/取消时不 validate/reload。
-- reload 失败会恢复原件并重新加载，恢复失败单独报告，坏草稿与日志保留并打印位置。
-- 手工站点不进入自动反代注册表，注册表保持原字节。
+- 编辑器取 `VISUAL` → `EDITOR` → 已安装的 nano/vi；允许 `vim -f` 这类简单参数，拒绝需要 shell 展开的值。未修改时不 validate/reload。
+- reload 失败会恢复原件并重新加载，恢复失败单独报告，草稿与日志位置会打印出来。
+- 手写的站点不进入脚本的反代登记，脚本也不会去改它们。
 
-**回滚手动编辑**：在脚本所在目录执行（路径替换为实际打印的备份绝对路径；该操作复用同一验证与冲突保护事务，不是直接覆盖）：
+**回滚手动编辑**（路径换成实际打印的备份；走同一套校验与冲突保护）：
 
 ```bash
 sudo bash -s -- '/etc/caddy/Caddyfile.manual-backup.实际时间.实际后缀' <<'BASH'
-source ./easyCaddy.sh
+source /usr/local/bin/ecaddy
 apply_manual_caddyfile "$1"
 BASH
 ```
 
-## 📦 依赖账本与卸载（菜单 2 / 11）
+## 🔄 脚本版本与更新（菜单 13）
 
-证书与日志功能需要 `jq`、OpenSSL、`flock`（util-linux）、GNU coreutils/findutils、logrotate 等。菜单 2 显示已安装/缺失状态，仅安装缺失项；直接使用证书菜单缺依赖时明确报错，不在后台安装软件。
+当前版本 **1.1.0**。平常运行不联网检查；需要时用菜单 `13` 或：
 
-**账本规则**（`/var/lib/easy-caddy/dependencies/installed-packages`）：
+```bash
+ecaddy version              # 只显示版本，不联网
+sudo ecaddy update --check  # 只检查
+sudo ecaddy update          # 检查后询问，确认才更新
+```
 
-- 只记录安装计划内、安装前不存在而安装后实际存在的包（含必要传递依赖）。
-- 重复执行不会把已有包重新认领；部分失败仍记录成功的新包。
-- 异常中断留下 pending 快照时拒绝自动认领，并提示先核对。
+- 更新源固定为本仓库 `main` 分支的 `easyCaddy.sh`。先下载到临时文件，检查脚本标识、唯一版本号和 Bash 语法，候选不会被执行；同版本不覆盖，不降级。
+- 确认后先保存唯一备份再原子替换：更新 `ecaddy` 时备份放在 `/usr/local/lib/easy-caddy/backups/`（避免在 PATH 里多出一个可执行文件）；更新下载的 `easyCaddy.sh` 时备份在它旁边。之后以 root 运行新脚本，`ecaddy` 会自动更新。
+- 只替换脚本，不改反代、证书、依赖或 Caddy 本身。后台证书任务使用自己的快照，重新开启一次复制或保存一次续签设置即可刷新。
 
-**菜单 11 卸载**：
+## 📦 依赖账本与卸载（菜单 11 / 15）
 
-- 默认只移除这些新增记录，可主动选择全部相关可卸载依赖。
-- 执行前先展示 APT 模拟的具体移除清单并确认，遇到清单外的连带移除则拒绝。
-- 不运行 `autoremove`，不默认移除 Caddy 或系统基础/Essential/Protected 包；已有包保留原归属。
+证书与日志功能需要 `jq`、OpenSSL、`flock`（util-linux）、GNU coreutils/findutils、logrotate 等。菜单 11 显示已安装/缺失状态，只安装缺失项；缺依赖时证书菜单会明确报错，不在后台装软件。
 
-## 📜 日志与轮转（菜单 8 / 9）
+- **账本**（`/var/lib/easy-caddy/dependencies/installed-packages`）只记录本脚本安装前不存在、安装后实际存在的包；重复执行不会把已有包认领为自己装的。
+- **菜单 15 卸载**默认只移除账本里的包；执行前展示 APT 模拟的移除清单并确认，清单外的连带移除会被拒绝；不运行 `autoremove`，不动 Caddy 和系统基础包。
 
-菜单 8 查看 Caddy 与证书同步任务的 journal，以及同步文件日志和按域名日志，单次最多最近 200 行，空数据明确提示。
+## 📜 日志与轮转（菜单 8 / 12）
 
-菜单 9 为 `/etc/easy-caddy/certificates/sync.log` 设置 **daily / weekly / monthly** 轮转：
+菜单 8 查看 Caddy 与证书任务的 journal、同步日志和按域名日志，每次最多最近 200 行。命令行用 `ecaddy logs [-n 行数] [-f]`。
 
-| 项 | 值 |
-| --- | --- |
-| 配置与状态目录 | `/var/lib/easy-caddy/logs/` |
-| 保留份数 | 14 份 |
-| 提前轮转 | 超过 10 MiB |
-| 旧文件 | 压缩保存 |
-| 触发 | `easy-caddy-logrotate.timer` 每小时检查 |
-
-配置先经 `logrotate --debug` 校验，写入或启用失败恢复原设置；使用 `copytruncate`，复制与截断之间存在 logrotate 文档所述的短暂并发写窗口。**轮转只覆盖 sync.log**；Caddy 与任务服务的 journal 继续沿用系统现有保留策略，不改全系统 journald。
+菜单 12 为 `/etc/easy-caddy/certificates/sync.log` 设置 **daily / weekly / monthly** 轮转：保留 14 份、超过 10 MiB 提前轮转、旧文件压缩，由 `easy-caddy-logrotate.timer` 每小时检查；配置先经 `logrotate --debug` 校验。只轮转 sync.log，不改系统 journald。
 
 ## ⏪ 回退与停止
 
-- **停止外部证书维护/复制任务**：`sudo systemctl disable --now easy-caddy-cert-sync.timer`；这不等于关闭 Caddy 原生续签，首次签发后的策略切换也会暂停。需要关闭域名续签时先使用菜单 `12 → 8` 并确认状态。若同时卸载辅助文件，停止后删除 `/etc/systemd/system/easy-caddy-cert-sync.{service,timer}` 与 `/usr/local/lib/easy-caddy/easyCaddy.sh`，再 `sudo systemctl daemon-reload`。这些操作不删除已导出/固定副本、不改 Caddy storage；记录保留时可以重新安装任务。
-- **代码回滚**：先停 timer，再恢复事前备份的 `easyCaddy.sh`；回滚不会从旧注册表重建手工配置。
-- **卸载 Caddy** 用菜单 10（删除配置），**删除反代**用菜单 6。
+- **停止证书复制 / 维护任务**：`sudo systemctl disable --now easy-caddy-cert-sync.timer`。这不等于关闭 Caddy 自己的续签；要关闭某个域名的续签请用 `ecaddy cert renew <域名> --off`。彻底移除时再删除 `/etc/systemd/system/easy-caddy-cert-sync.{service,timer}` 与 `/usr/local/lib/easy-caddy/`，然后 `sudo systemctl daemon-reload`。
+- **移除 ecaddy 命令**：`sudo rm /usr/local/bin/ecaddy`（不影响 Caddy 与配置；下次以 root 运行 `easyCaddy.sh` 会重新安装）。
+- **卸载 Caddy**：菜单 14（会删除配置与登记，需输入 `yes`）；**删除单个反代**：菜单 4 或 `ecaddy rm`。
 
 ## 🧪 开发与测试
 
-回归测试是开发工具，运行方式与证据说明见 [tests/README.md](tests/README.md)。测试需要 Linux、Bash、Python 3 和对应的 Caddy/nginx 二进制（使用部署脚本本身不需要 Python）。`systemctl`/`journalctl` 等使用隔离模拟，配置解析执行真实 `caddy validate` / `nginx -t`；**模拟结果不代表生产服务已部署**，实际 HTTPS 请求与系统服务部署需在专门环境验证。
+回归测试是开发工具，运行方式见 [tests/README.md](tests/README.md)。需要 Linux、Bash、Python 3 和对应的 Caddy/nginx 二进制。`systemctl`/`journalctl` 等使用隔离模拟，配置解析走真实 `caddy validate` / `nginx -t`；**模拟结果不代表生产环境已部署**，真实 HTTPS 签发需在有公网域名的机器上验证。
 
 ## 🌿 附带：nginx 版（easy_nginx.sh）
 
@@ -246,12 +303,12 @@ BASH
 curl -o easy_nginx.sh https://raw.githubusercontent.com/duya07/easy_Caddy/refs/heads/main/easy_nginx.sh && chmod +x easy_nginx.sh && ./easy_nginx.sh
 ```
 
-nginx 版额外限制（远程上游为 `http(s)://host[:port]`，IPv6 上游用方括号；必须带协议前缀，不支持路径、查询串、锚点或认证信息）：
+nginx 版额外限制（远程上游为 `http(s)://host[:port]`，IPv6 用方括号；必须带协议前缀，不支持路径、查询串、锚点或认证信息）：
 
-- `proxy_pass` 域名在启动 / reload 时解析一次并缓存，上游 IP 变化后需 reload 才生效。
-- HTTPS 上游靠脚本生成的 `proxy_ssl_server_name on;` 发 SNI；缺该指令时多站点上游会返回默认站点或拒绝连接。
-- nginx 默认不验证 HTTPS 上游证书（`proxy_ssl_verify` 默认 off）；需要校验的部署自行配置 `proxy_ssl_verify on` 与 `proxy_ssl_trusted_certificate`。Caddy 的 HTTPS 上游默认验证证书。
-- 「反向代理（菜单 3）」下「已知限制」列出的三条（写死的绝对链接 / JS 域名不改写、WAF / 反爬 / 地域限制、Host 头改写为上游主机名）对 nginx 版同样适用——nginx 版生成的配置同样把 Host 设为上游主机名。
+- `proxy_pass` 域名在启动 / reload 时解析一次并缓存，上游 IP 变化后需 reload。
+- HTTPS 上游靠脚本生成的 `proxy_ssl_server_name on;` 发 SNI。
+- nginx 默认不验证 HTTPS 上游证书（`proxy_ssl_verify` 默认 off）；需要时自行配置 `proxy_ssl_verify on` 与 `proxy_ssl_trusted_certificate`。Caddy 默认验证。
+- 上文“已知限制”三条对 nginx 版同样适用。
 - nginx 修改配置保留手工设置；无法确定目标代理位置时拒绝修改。
 
 ---

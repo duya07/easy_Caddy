@@ -164,7 +164,7 @@ class Fixture:
 def menu():
     c=Fixture('menu');p=c.main('0\n')
     assert p.returncode==0
-    for n in range(14):assert re.search(r'(?m)^\s*'+str(n)+r'(?:\)|[ \t])',p.stdout),n
+    for n in range(16):assert re.search(r'(?m)^\s*'+str(n)+r'(?:\)|[ \t])',p.stdout),n
     for label in ['依赖检测与安装','依赖卸载','日志查看','日志轮转设置','证书管理','手动编辑']:assert label in p.stdout,label
     assert '\x1b' not in p.stdout
     assert c.call('printf SOURCE_SAFE',expected=0).stdout=='SOURCE_SAFE'
@@ -220,24 +220,24 @@ def cascade_refused():
 
 def certificate_context():
     c=Fixture('certificate-context',populated=True)
-    for option,prompt in [(2,'请输入证书父目录'),(4,'请选择域名'),(5,'请选择域名'),(6,'请选择域名')]:
-        p=c.main('12\n'+str(option)+'\n')
+    for option,prompt in [(6,'请输入证书父目录'),(10,'请选择域名'),(7,'请选择域名'),(8,'请选择域名')]:
+        p=c.main('5\n'+str(option)+'\n')
         assert p.returncode==0
         assert str(c.dest) in p.stdout and 'alpha.test' in p.stdout
         assert p.stdout.index('当前目的目录')<p.stdout.index(prompt)
-    p=c.main('12\n1\n0\n0\n')
+    p=c.main('5\n1\n0\n0\n')
     assert '当前有效' in p.stdout and '证书与私钥匹配' in p.stdout and 'alpha.test' in p.stdout
-    p=c.main('12\n3\n0\n0\n')
+    p=c.main('5\n9\n0\n0\n')
     assert '已有证书' in p.stdout and (c.dest/'alpha.test/fullchain.pem').exists()
-    p=c.main('12\n6\n1\n0\n0\n')
+    p=c.main('5\n8\n1\n0\n0\n')
     assert '复制登记已取消' in p.stdout
     assert (c.state/'export-domains').read_text()==''
 
 def certificate_empty():
     c=Fixture('certificate-empty')
-    p=c.main('12\n2\n');assert '当前目的目录：未设置' in p.stdout and '无已登记域名' in p.stdout
-    p=c.main('12\n5\n');assert '无已签发证书' in p.stdout and '当前没有可选域名' in p.stdout
-    p=c.main('12\n6\n0\n0\n');assert '当前没有已登记域名' in p.stdout
+    p=c.main('5\n6\n');assert '当前目的目录：未设置' in p.stdout and '无已登记域名' in p.stdout
+    p=c.main('5\n7\n');assert '无已签发证书' in p.stdout and '当前没有可选域名' in p.stdout
+    p=c.main('5\n8\n0\n0\n');assert '当前没有已登记域名' in p.stdout
 
 def logs():
     c=Fixture('logs',populated=True)
@@ -294,8 +294,8 @@ def tty_pages():
     master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',48,40,0,0))
     proc=subprocess.Popen(['/usr/bin/bash',str(script)],stdin=slave,stdout=slave,stderr=slave,env=c.env,start_new_session=True)
     os.close(slave);chunks=[];buffer=b''
-    steps=[('请输入选项: ',b'4\n'),('按回车返回',b'\n'),('请输入选项: ',b'3\n'),('请输入选项 > ',b'0\n'),
-           ('请输入选项: ',b'12\n'),('请选择 > ',b'2\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
+    steps=[('请输入选项: ',b'6\n'),('按回车返回',b'\n'),('请输入选项: ',b'2\n'),('按回车返回',b'\n'),
+           ('请输入选项: ',b'5\n'),('请选择 > ',b'6\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
            ('请选择 > ',b'0\n'),('请输入选项: ',b'0\n')]
     deadline=time.monotonic()+20
     try:
