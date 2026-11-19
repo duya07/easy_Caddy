@@ -1,0 +1,34 @@
+# 测试证据目录（tests/README.md：整棵目录按含私钥材料管理）
+evidence/
+verifier-*/
+
+# 证书与私钥
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+*.der
+
+# 日志
+*.log
+
+# 环境与凭据
+.env
+.env.*
+!.env.example
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 编辑器与系统垃圾
+.DS_Store
+*.swp
+*~
+
+# 备份文件
+*.bak
+*.orig
