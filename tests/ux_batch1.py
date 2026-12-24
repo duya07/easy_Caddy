@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Isolated Linux acceptance for the 1.2.0 usability batch; real Bash, mocked services."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import re
+import select
 import shlex
+import struct
 import subprocess
 import sys
 import tarfile
+import termios
+import time
+import unicodedata
 
 
 class Suite:
@@ -109,6 +117,44 @@ class Fixture:
     def call(self, command, stdin='', timeout=60):
         return self.execute(['/bin/bash', '-c', 'source "$1" || exit 98; ' + command, '_', self.suite.script],
                             stdin, timeout)
+
+    def terminal(self, argv, steps=(), size=(24, 80), stdin=None, timeout=30):
+        """Run on a real PTY; steps are (marker, answer) or (marker, answer, new size). Returns (exit, plain text)."""
+        self.steps += 1
+        master, slave = pty.openpty()
+        resize = lambda rows, cols: fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        resize(*size)
+        proc = subprocess.Popen([str(x) for x in argv], stdin=slave if stdin is None else subprocess.PIPE,
+                                stdout=slave, stderr=slave, env=self.env, start_new_session=True)
+        if stdin is not None:
+            proc.stdin.write(stdin.encode())
+            proc.stdin.close()
+        raw, seen, steps, deadline = bytearray(), 0, list(steps), time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .1)[0]:
+                    raw += os.read(master, 65536)
+                elif proc.poll() is not None:
+                    break
+                while steps and steps[0][0].encode() in raw[seen:]:
+                    marker, answer, *extra = steps.pop(0)
+                    seen = raw.index(marker.encode(), seen) + len(marker.encode())
+                    if extra:
+                        resize(*extra[0])
+                    os.write(master, answer.encode())
+            check(proc.poll() is not None and not steps, 'terminal timeout', steps, raw.decode('utf-8', 'replace')[-1500:])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            os.close(master)
+            os.close(slave)
+            (self.root / f'step-{self.steps:03d}.terminal').write_bytes(raw)
+        text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', raw.decode('utf-8')).replace('\r\n', '\n')
+        return proc.returncode, text
+
+    def terminal_call(self, command, *args, **options):
+        return self.terminal(['/bin/bash', '-c', 'source "$1" || exit 98; ' + command, '_', self.suite.script], *args, **options)
 
     def cli(self, *args, stdin=''):
         return self.execute(['/bin/bash', self.suite.script, *args], stdin)
@@ -553,6 +599,73 @@ def same_session(c):
     check('反向代理配置成功' in p.stdout and domains(c) == ['copied.test', 'wanted.test'], p, domains(c))
 
 
+# A6: real terminal width, wrapping by display width.
+def columns(text):
+    return sum(2 if unicodedata.east_asian_width(x) in 'WF' else 1 for x in text)
+
+
+LONG_TEXT = ('证书通常在几十秒内签发；运行 ecaddy cert wait app.example.com 查看，'
+             '文件在 /root/cert/app.example.com/fullchain.pem，“仅 DNS”→ 再等一会儿。')
+
+
+def wrap_text(c):
+    tokens = re.findall(r'[!-~]+', LONG_TEXT)
+    for locale in ['C.UTF-8', 'C']:
+        c.env['LC_ALL'] = locale
+        for width in [1, 2, 3, 5, 10, 20, 44, 60, 80, 200]:
+            for function, first, rest in [('ui_sub', '  ', '  '), ('ui_warn', '  ! ', '    '), ('ui_ok', '  ✓ ', '    '),
+                                          ('ui_sub "· "', '  · ', '    ')]:
+                command = 'ui_measure; ' + (function + shlex.quote(LONG_TEXT) if '"' in function else function + ' ' + shlex.quote(LONG_TEXT))
+                code, text = c.terminal_call(command, size=(24, width), timeout=10)
+                lines = text.rstrip('\n').split('\n')
+                room = max(width - len(first), 2)
+                check(code == 0 and lines[0].startswith(first) and all(x.startswith(rest) for x in lines[1:]), locale, width, lines)
+                bodies = [x[len(first):] for x in lines]
+                check(all(columns(x) <= room for x in bodies), locale, width, lines)
+                check(''.join(bodies).replace(' ', '') == LONG_TEXT.replace(' ', ''), 'text lost', locale, width, lines)
+                for token in tokens:
+                    if len(token) <= room:
+                        check(any(token in x for x in bodies), 'token split', token, width, lines)
+        p = c.call('ui_sub ' + shlex.quote(LONG_TEXT))
+        check(p.stdout == '  ' + LONG_TEXT + '\n', 'piped output must stay on one line', p)
+
+
+def width_sources(c):
+    show = 'ui_measure; _ui_cols; echo; ui_rule 90 -'
+    code, text = c.terminal_call(show, size=(24, 44))
+    check(text.split('\n')[0] == '44' and columns(text.split('\n')[1]) == 44, text)
+    code, text = c.terminal_call(show, size=(24, 44), stdin='')
+    check(text.split('\n')[0] == '44', 'stdin is a pipe', text)
+    for size, rule in [(10, 20), (20, 20), (64, 64), (150, 64)]:
+        code, text = c.terminal_call(show, size=(24, size))
+        check(text.split('\n')[0] == str(size) and columns(text.split('\n')[1]) == rule, size, text)
+    check(c.call(show).stdout.split('\n')[0] == '80', 'not a terminal')
+    for value, expected in [('50', '50'), ('0', '44'), ('abc', '44'), ('', '44')]:
+        c.env['COLUMNS'] = value
+        code, text = c.terminal_call(show, size=(24, 44))
+        check(text.split('\n')[0] == expected, value, text)
+
+
+def width_table(c):
+    p = c.call('for x in "─" "│" "┌" "·" "→" "●" "○" "◆" "✓" "›" "…" "“" "”" "a"; do _ui_width "$x"; done; echo; for x in 中 ， 。 （; do _ui_width "$x"; done')
+    check(p.stdout == '1' * 14 + '\n' + '2' * 4, p.stdout)
+
+
+def narrow_menu(c):
+    c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
+    copying(c, 'alpha.test')
+    c.tool('stty', 'echo x >> "$UX_ROOT/stty.trace"; exec /usr/bin/stty "$@"')
+    ask = '请输入选项: '
+    code, text = c.terminal(['/bin/bash', c.suite.script], [(ask, '6\n'), ('按回车返回', '\n', (40, 100)), (ask, '0\n')], size=(40, 44))
+    first, second = text.split('Caddy 服务状态')[0], text.split('按回车返回')[1]
+    lines = first.split('\n')
+    check(code == 0 and all(columns(x) <= 44 for x in lines), [x for x in lines if columns(x) > 44])
+    status = next(i for i, x in enumerate(lines) if '反代 1 个' in x)
+    check('脚本版本' not in lines[status] and lines[status + 1].startswith('  脚本版本：'), lines[status:status + 2])
+    check(any('反代 1 个   脚本版本：' in x for x in second.split('\n')) and '─' * 62 in second, 'resized page', second)
+    check(len((c.root / 'stty.trace').read_text().split()) <= 3, 'width read more than once per page')
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -572,7 +685,11 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a3-certificate-request-never-cancels-copy', request_keeps_copy),
          ('b3-add-confirms-plan-and-skips-copy-question', add_flow),
          ('b3-edit-and-replace-confirm', edit_flow),
-         ('b3-earlier-answers-do-not-leak', same_session)]
+         ('b3-earlier-answers-do-not-leak', same_session),
+         ('a6-wrap-by-display-width', wrap_text),
+         ('a6-width-sources-and-rule-limits', width_sources),
+         ('a6-symbol-widths', width_table),
+         ('a6-menu-fits-narrow-terminal', narrow_menu)]
 
 
 def main():

@@ -9,6 +9,9 @@ SCRIPT_UPDATE_SOURCE_URL='https://raw.githubusercontent.com/duya07/easy_Caddy/re
 #   证书管理：单独申请、删除、续签设置、复制到其它目录
 # 适用于 Debian/Ubuntu（APT + systemd）
 
+# Bash 会在外部命令之后自己改写 COLUMNS，窗口变化后留下旧值；关掉它，COLUMNS 只代表用户传入的宽度。
+if [[ "${BASH_SOURCE[0]}" = "$0" ]]; then shopt -u checkwinsize; fi
+
 # Production ignores environment-supplied test paths. Source callers can still set paths after loading.
 if [ "${EASY_CADDY_TEST_MODE:-0}" = 1 ]; then
     CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
@@ -1316,10 +1319,83 @@ ui_paint() {
 
 ui_say() { ui_paint "$1" "$2"; printf '\n'; }
 
-# ui_rule <sgr> [字符]：分隔线，宽度随终端（40-64 列）
+# ui_measure：读一次终端宽度，写入 UI_COLS
+# 必须在父进程直接调用：在 $(…) 里 stdout 是管道，读不到宽度，变量也传不回来。
+ui_measure() {
+    local fd size=''
+    UI_COLS=80
+    [ -t 1 ] || return 0
+    # stdin 可能是管道，所以从 stdout 的副本读
+    exec {fd}>&1
+    size=$(stty size <&"$fd" 2>/dev/null) || size=''
+    exec {fd}>&-
+    size=${size##* }
+    if [[ "$size" =~ ^[1-9][0-9]{0,4}$ ]]; then UI_COLS=$size; fi
+}
+
+# _ui_cols [变量名]：当前列数；给出变量名时写入变量，不产生子进程
+_ui_cols() {
+    local __ui_cols=${COLUMNS:-}
+    [[ "$__ui_cols" =~ ^[1-9][0-9]{0,4}$ ]] || __ui_cols=${UI_COLS:-80}
+    if [ -n "${1:-}" ]; then printf -v "$1" '%s' "$__ui_cols"; else printf '%s' "$__ui_cols"; fi
+}
+
+# _ui_width <文本> [变量名]：显示宽度。中日韩文字和全角标点算 2，其余（含制表符线、· → ● “ ”）算 1
+_ui_width() {
+    # 没设 UTF-8 语言环境时也要按字符而不是按字节数
+    local LC_ALL=C.UTF-8
+    local __ui_text=${1:-} __ui_total=0 __ui_i __ui_code
+    for ((__ui_i = 0; __ui_i < ${#__ui_text}; __ui_i++)); do
+        printf -v __ui_code '%d' "'${__ui_text:__ui_i:1}" 2>/dev/null || __ui_code=0
+        if [ "$__ui_code" -ge 11904 ]; then __ui_total=$((__ui_total + 2)); else __ui_total=$((__ui_total + 1)); fi
+    done
+    if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$__ui_total"; else printf '%s' "$__ui_total"; fi
+}
+
+# _ui_wrap <文本> <列数>：按显示宽度折行，结果放 UI_LINES
+# 连续的 ASCII（域名、路径、命令）不拆开，除非它自己就比一行长。
+_ui_wrap() {
+    local LC_ALL=C.UTF-8
+    local text=$1 max=$2 line='' used=0 i=0 token width
+    UI_LINES=()
+    # 至少放得下一个汉字；每轮 i 至少前进一个字符，不会原地打转
+    [ "$max" -ge 2 ] || max=2
+    while [ "$i" -lt "${#text}" ]; do
+        token=${text:i}
+        if [[ "$token" =~ ^[[:graph:]]+ ]] && token=${BASH_REMATCH[0]} && token=${token%%[^[:ascii:]]*} && [ -n "$token" ]; then :
+        else token=${text:i:1}; fi
+        i=$((i + ${#token}))
+        if [ "$token" = $'\n' ]; then UI_LINES+=("$line"); line=''; used=0; continue; fi
+        _ui_width "$token" width
+        if [ $((used + width)) -gt "$max" ]; then
+            if [ "$used" -gt 0 ]; then UI_LINES+=("${line%"${line##*[! ]}"}"); line=''; used=0; fi
+            [ "$token" != ' ' ] || continue
+            while [ "$width" -gt "$max" ]; do
+                UI_LINES+=("${token:0:max}"); token=${token:max}; width=$((width - max))
+            done
+        fi
+        line+=$token; used=$((used + width))
+    done
+    if [ -n "$line" ] || [ "${#UI_LINES[@]}" -eq 0 ]; then UI_LINES+=("$line"); fi
+}
+
+# _ui_block <sgr> <首行前缀> <前缀后的标记> <文本>：终端里折行并对齐，其它输出保持一行
+_ui_block() {
+    local sgr=$1 prefix=$2 mark=$3 text=$4 cols line indent
+    if [ ! -t 1 ]; then printf '%s' "$prefix"; ui_say "$sgr" "$mark$text"; return 0; fi
+    if [ -z "$mark" ] && [[ "$text" == '· '* ]]; then mark='· '; text=${text#'· '}; fi
+    _ui_cols cols; _ui_width "$prefix$mark" indent
+    _ui_wrap "$text" "$((cols - indent))"
+    for line in "${UI_LINES[@]}"; do
+        printf '%s' "$prefix"; ui_say "$sgr" "$mark$line"
+        printf -v prefix '%*s' "$indent" ''; mark=''
+    done
+}
+
+# ui_rule <sgr> [字符]：分隔线，宽度随终端（20-64 列）
 ui_rule() {
     local i line='' char=${2:-─} width
-    width=$(_ui_cols); [ "$width" -gt 64 ] && width=64; [ "$width" -lt 40 ] && width=40
+    _ui_cols width; [ "$width" -gt 64 ] && width=64; [ "$width" -lt 20 ] && width=20
     ui_color_enabled || char=-
     for ((i = 2; i < width; i++)); do line+=$char; done
     printf '  '; ui_say "$1" "$line"
@@ -1337,7 +1413,7 @@ ui_group() {
 # ui_pad <文本> <显示宽度>：按显示宽度（中文算 2）右侧补空格
 ui_pad() {
     local text=$1 width=$2 w
-    w=$(_ui_width "$text")
+    _ui_width "$text" w
     printf '%s' "$text"
     [ "$w" -lt "$width" ] && printf '%*s' "$((width - w))" ''
     return 0
@@ -1346,14 +1422,14 @@ ui_pad() {
 # ui_item <编号> <名称> [说明] [名称 SGR] [说明 SGR]
 #   形如 "    1  添加反向代理      本机端口或其它网址"，终端太窄时说明换到下一行
 ui_item() {
-    local num=${1:-} label=${2:-} desc=${3:-} lsgr=${4:-} dsgr=${5:-90} cols lw=18 w
-    cols=$(_ui_cols)
+    local num=${1:-} label=${2:-} desc=${3:-} lsgr=${4:-} dsgr=${5:-90} cols lw=18 w dw
+    _ui_cols cols
     printf '  '; ui_paint 36 "$(printf '%3s' "$num")"; printf '  '
     if [ -z "$desc" ]; then ui_say "$lsgr" "$label"; return 0; fi
-    w=$(_ui_width "$label")
-    if [ $((7 + lw + 2 + $(_ui_width "$desc"))) -gt "$cols" ] || [ "$w" -gt "$lw" ]; then
+    _ui_width "$label" w; _ui_width "$desc" dw
+    if [ $((7 + lw + 2 + dw)) -gt "$cols" ] || [ "$w" -gt "$lw" ]; then
         ui_say "$lsgr" "$label"
-        printf '       '; ui_say "$dsgr" "$desc"
+        _ui_block "$dsgr" '       ' '' "$desc"
         return 0
     fi
     if [ -n "$lsgr" ] && ui_color_enabled; then printf '\033[%sm' "$lsgr"; fi
@@ -1365,7 +1441,7 @@ ui_item() {
 # ui_sub <说明>：灰色说明行
 ui_sub() {
     [ -n "${1:-}" ] || return 0
-    printf '  '; ui_say 90 "$1"
+    _ui_block 90 '  ' '' "$1"
 }
 
 ui_ask() {
@@ -1373,11 +1449,11 @@ ui_ask() {
 }
 
 ui_warn() {
-    printf '  '; ui_say '33' "! ${1:-}"
+    _ui_block 33 '  ' '! ' "${1:-}"
 }
 
 ui_ok() {
-    printf '  '; ui_say '32' "✓ ${1:-}"
+    _ui_block 32 '  ' '✓ ' "${1:-}"
 }
 
 # ui_field <名称> <值> [名称 SGR] [值 SGR]
@@ -1412,6 +1488,7 @@ ui_confirm() {
 ui_interactive() { [ -t 0 ] && [ -t 1 ]; }
 
 ui_page() {
+    ui_measure
     if ui_interactive && [ "${TERM:-}" != dumb ]; then printf '\033[2J\033[H'; fi
     ui_header "$1"
 }
@@ -1537,16 +1614,18 @@ certificate_select_domain() {
 }
 
 show_menu() {
-    local caddy_status count
+    local caddy_status count state color cols width
     caddy_status=$(systemctl is-active caddy 2>/dev/null)
     count=$(proxy_registry_domains 2>/dev/null | wc -l)
     ui_page 'Caddy 一键部署与管理'
-    printf '  Caddy '
-    if [ "$caddy_status" = active ]; then ui_paint '32' '● 运行中'
-    elif check_caddy_installed; then ui_paint '33' '○ 未运行'
-    else ui_paint '33' '○ 未安装'; fi
-    ui_paint 90 "   反代 ${count} 个   脚本版本：$SCRIPT_VERSION"
-    printf '\n'
+    if [ "$caddy_status" = active ]; then color=32 state='● 运行中'
+    elif check_caddy_installed; then color=33 state='○ 未运行'
+    else color=33 state='○ 未安装'; fi
+    printf '  Caddy '; ui_paint "$color" "$state"; ui_paint 90 "   反代 ${count} 个"
+    # 一行放不下时版本挪到下一行
+    _ui_cols cols; _ui_width "  Caddy $state   反代 ${count} 个   脚本版本：$SCRIPT_VERSION" width
+    if [ -t 1 ] && [ "$width" -gt "$cols" ]; then printf '\n  '; else printf '   '; fi
+    ui_say 90 "脚本版本：$SCRIPT_VERSION"
     if [ -n "${ECADDY_BIN:-}" ] && [ -x "$ECADDY_BIN" ]; then ui_sub '命令行用法：ecaddy -h'; fi
     certificate_main_summary 2>/dev/null || true
     printf '\n'
@@ -3524,7 +3603,7 @@ certificate_watch_domain() {
             return 0
         fi
         [ "$code" = 2 ] || return 1
-        elapsed=$((SECONDS-began))
+        elapsed=$((SECONDS-began)); ui_measure
         printf '\r  已等待 %s 秒，还在等待可用证书。输入 r 并回车可返回菜单。\n' "$elapsed"
         if [ "$elapsed" -ge 120 ]; then
             ui_warn '已经等了两分钟还没签发。可另开终端运行 ecaddy logs 查看 Caddy 报的原因。'
@@ -3559,7 +3638,7 @@ certificate_main_summary() {
     if [ "$ready" = "$total" ]; then
         ui_sub "证书副本：$ready/$total 已复制到 $dest"
     else
-        printf '  '; ui_say 33 "证书副本：$ready/$total 已复制，其余还在等待签发（证书管理 → 证书列表）"
+        _ui_block 33 '  ' '' "证书副本：$ready/$total 已复制，其余还在等待签发（证书管理 → 证书列表）"
     fi
 }
 
@@ -3799,36 +3878,6 @@ certificate_browse_menu() {
       return "$detail_rc"
     fi
   done
-}
-
-_ui_cols() {
-  local c="${COLUMNS:-}"
-  if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -gt 0 ] 2>/dev/null; then
-    printf "%s" "$c"
-  else
-    printf "80"
-  fi
-}
-
-_ui_width() {
-  local s="${1:-}"
-  local w=0 i ch code
-  local len=${#s}
-  for ((i=0;i<len;i++)); do
-    ch="${s:i:1}"
-    [ -z "$ch" ] && continue
-    if [ "$ch" = "'" ]; then
-      code=39
-    else
-      printf -v code "%d" "'$ch" 2>/dev/null || code=200
-    fi
-    if [ "$code" -ge 32 ] && [ "$code" -le 126 ]; then
-      w=$((w+1))
-    else
-      w=$((w+2))
-    fi
-  done
-  printf "%d" "$w"
 }
 
 proxy_view_adapt_json() {
@@ -4420,6 +4469,7 @@ if [ "$#" -gt 0 ]; then
         -*) certificate_error "未知参数：$1"; printf '运行 ecaddy -h 查看用法。\n' >&2; exit 2 ;;
         *) ecaddy_ensure_installed
             certificate_worker_refresh
+            ui_measure
             ecaddy_cli "$@"; exit $? ;;
     esac
 fi
