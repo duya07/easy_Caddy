@@ -890,16 +890,17 @@ function proxy_wizard() {
     proxy_backend_hint "$kind"
     proxy_read_backend "$kind" || return 1
     proxy_show_plan "$domain" "$PROXY_BACKEND"
+    printf '\n'
     if [ "$mode" = replace ]; then
         # 只换后端：证书、复制登记都不动
-        printf '\n'
+        ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
         apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace
         return $?
     fi
-    printf '\n'
-    certificate_collect_choice "$domain" || return 1
+    ui_confirm '确认添加？[Y/n，回车=添加]：' || return 1
     apply_reverse_proxy "$domain" "$PROXY_BACKEND" || return 1
-    certificate_after_proxy "$domain"
+    ui_sub '要把证书给其它程序用：证书管理 → 7。'
+    certificate_after_proxy "$domain" keep
 }
 
 # 兼容旧入口：本地端口 / 远程网址
@@ -955,6 +956,7 @@ function proxy_edit_wizard() {
     fi
     proxy_show_plan "$domain" "$PROXY_BACKEND"
     printf '\n'
+    ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
     apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace
 }
 
@@ -1392,6 +1394,20 @@ ui_read() {
     printf -v "$__ui_var" '%s' "$__ui_line"
 }
 
+# ui_confirm <提示>：回车或 y 继续；n 或输入结束返回 1
+ui_confirm() {
+    local answer
+    while true; do
+        ui_read answer "$1" || { ui_warn '输入结束，已取消。'; return 1; }
+        answer=$(proxy_trim "$answer")
+        case "${answer,,}" in
+            ''|y|yes) return 0 ;;
+            n|no) ui_sub '已取消，没有改动。'; return 1 ;;
+            *) ui_warn '请输入 y 或 n。' ;;
+        esac
+    done
+}
+
 # Interactive page layer; business functions remain in the single-file script.
 ui_interactive() { [ -t 0 ] && [ -t 1 ]; }
 
@@ -1608,7 +1624,7 @@ function certificate_menu() {
             6) ui_page '设置复制目录'; certificate_set_directory_menu ;;
             7) ui_page '开启域名复制'
                 if certificate_overview full && certificate_select_domain available; then
-                    certificate_collect_choice "$CERT_SELECTED_DOMAIN" && certificate_after_proxy "$CERT_SELECTED_DOMAIN"
+                    certificate_copy_enable "$CERT_SELECTED_DOMAIN" yes
                 fi ;;
             8) ui_page '取消域名复制'
                 if certificate_overview state && certificate_select_domain registered; then
@@ -2643,48 +2659,97 @@ function install_certificate_sync_timer() (
     printf '关闭此页面不会中断 Caddy 申请；也可以留在当前页面等待结果。\n'
 )
 
-# 只收集输入，数据由成功的反代事务之后提交。
+# certificate_copy_registered <域名>：0 已登记复制，1 未登记，2 登记读不到
+certificate_copy_registered() {
+    local domains
+    domains=$(certificate_read_domains) || return 2
+    printf '%s\n' "$domains" | grep -Fxq -- "$1"
+}
+
+# certificate_ask_directory <域名>：询问复制父目录，结果放 CERT_CHOSEN_DIRECTORY（只收集，不保存）
+certificate_ask_directory() {
+    local domain=$1 path
+    CERT_CHOSEN_DIRECTORY=''
+    ui_sub "填一个父目录，脚本会在下面自动建 $domain 子目录。"
+    ui_sub "例如填 /root/cert，证书就放在 /root/cert/$domain/fullchain.pem 和 privkey.pem。"
+    ui_read path '请输入证书父目录（绝对路径或 ~/）：' || { printf '输入结束，已取消。\n'; return 1; }
+    certificate_check_directory "$path" "$domain"
+}
+
+certificate_check_directory() {
+    local path=$1 domain=$2 answer
+    path=$(certificate_normalize_destination_input "$path") || return 1
+    path=$(certificate_validate_destination "$path") || return 1
+    certificate_destination_preview "$path" "$domain" || return 1
+    if [ "${path##*/}" = "$domain" ]; then
+        ui_read answer '父目录末尾已经是域名，继续会多出一层。仍然使用？[y/N]：' || return 1
+        case "${answer,,}" in y|yes) ;; *) printf '已取消，请重新选择父目录。\n'; return 1 ;; esac
+    fi
+    CERT_CHOSEN_DIRECTORY=$path
+}
+
+# certificate_copy_enable <域名> <yes|no>：开启复制（证书菜单 7 与 ecaddy cert copy 共用）
+# 第二个参数为 yes 时，没设过父目录就询问；no 时直接报错。
+certificate_copy_enable() {
+    local domain=$1 ask=$2 rc=0 registered dest
+    certificate_copy_registered "$domain"; registered=$?
+    [ "$registered" -le 1 ] || return 1
+    if [ ! -e "$CERT_STATE_DIR/export-directory" ]; then
+        if [ "$ask" != yes ]; then
+            certificate_error '还没有设置复制目录，请先运行：ecaddy cert dir <父目录>'; return 1
+        fi
+        certificate_ask_directory "$domain" && set_certificate_export_directory "$CERT_CHOSEN_DIRECTORY" || return 1
+    fi
+    if [ "$registered" = 0 ]; then ui_sub "$domain 已经开启复制，不用重复设置。"
+    else register_certificate_export "$domain" || return 1; fi
+    sync_certificates "$domain" || rc=1
+    install_certificate_sync_timer || rc=1
+    if [ "$rc" != 0 ]; then
+        certificate_error '证书导出待完成/自动任务安装失败；登记保留供重试。'; return 1
+    fi
+    if [ "$registered" = 0 ]; then
+        dest=$(certificate_read_directory) || return 1
+        ui_sub "目标目录：$dest/$domain"
+    else
+        printf '已开启 %s 的证书复制；证书签发或续签后会自动更新副本。\n' "$domain"
+    fi
+}
+
+# 单独申请证书时询问是否复制；只收集输入，申请成功后才提交。
 function certificate_collect_choice() {
     CERT_CHOICE=no; CERT_CHOSEN_DIRECTORY=''; CERT_DIRECTORY_IS_NEW=0
-    local answer path domain=${1:-${CERT_SELECTED_DOMAIN:-example.com}} duplicate_answer
+    local answer path domain=${1:-${CERT_SELECTED_DOMAIN:-example.com}}
     while true; do
         ui_read answer '证书要另外复制一份给其它程序用吗？[y/N，回车=不需要]：' || { printf '输入结束，已取消。\n'; return 1; }
         case "${answer,,}" in y|yes) CERT_CHOICE=yes; break ;; n|no|'') return 0 ;; *) printf '请输入 y/yes 或 n/no。\n' ;; esac
     done
     if [ -e "$CERT_STATE_DIR/export-directory" ]; then
         path=$(certificate_read_directory) || return 1
+        certificate_check_directory "$path" "$domain"
     else
-        ui_sub "填一个父目录，脚本会在下面自动建 $domain 子目录。"
-        ui_sub "例如填 /root/cert，证书就放在 /root/cert/$domain/fullchain.pem 和 privkey.pem。"
-        ui_read path '请输入证书父目录（绝对路径或 ~/）：' || { printf '输入结束，已取消。\n'; return 1; }
         CERT_DIRECTORY_IS_NEW=1
-    fi
-    path=$(certificate_normalize_destination_input "$path") || return 1
-    CERT_CHOSEN_DIRECTORY=$(certificate_validate_destination "$path") || return 1
-    certificate_destination_preview "$CERT_CHOSEN_DIRECTORY" "$domain" || return 1
-    if [ "${CERT_CHOSEN_DIRECTORY##*/}" = "$domain" ]; then
-        ui_read duplicate_answer '父目录末尾已经是域名，继续会多出一层。仍然使用？[y/N]：' || return 1
-        case "${duplicate_answer,,}" in y|yes) ;; *) printf '已取消，请重新选择父目录。\n'; return 1 ;; esac
+        certificate_ask_directory "$domain"
     fi
 }
 
+# certificate_after_proxy <域名> <keep|copy> [新的复制父目录]：配置生效之后的证书步骤
+#   keep：不改动复制登记，已登记的照常同步一次；copy：登记并开启后台同步
+# 行为只由参数决定，不读取会残留的全局变量；这里从不取消登记。
 function certificate_after_proxy() {
-    local domain=$1 failed=0
-    if [ "$CERT_CHOICE" = no ]; then
-        unregister_certificate_export "$domain" || {
-            certificate_error '反代配置已应用，但旧证书登记取消失败。'; return 1;
-        }
-        certificate_watch_domain "$domain"
-        return $?
+    local domain=$1 action=$2 directory=${3:-} failed=0 registered
+    if [ "$action" = copy ]; then
+        if [ -n "$directory" ]; then
+            set_certificate_export_directory "$directory" || {
+                certificate_error '反代配置已应用，证书同步未启用（目录设置失败）。'; return 1;
+            }
+        fi
+        register_certificate_export "$domain" || { certificate_error '反代配置已应用，证书登记失败。'; return 1; }
+        sync_certificates "$domain" || failed=1
+        install_certificate_sync_timer || failed=1
+    else
+        certificate_copy_registered "$domain"; registered=$?
+        case "$registered" in 0) sync_certificates "$domain" || failed=1 ;; 1) ;; *) failed=1 ;; esac
     fi
-    if [ "$CERT_DIRECTORY_IS_NEW" -eq 1 ]; then
-        set_certificate_export_directory "$CERT_CHOSEN_DIRECTORY" || {
-            certificate_error '反代配置已应用，证书同步未启用（目录设置失败）。'; return 1;
-        }
-    fi
-    register_certificate_export "$domain" || { certificate_error '反代配置已应用，证书登记失败。'; return 1; }
-    sync_certificates "$domain" || failed=1
-    install_certificate_sync_timer || failed=1
     if [ "$failed" -ne 0 ]; then
         certificate_error '反代配置已应用，证书导出待完成/自动任务安装失败；登记保留供重试。'; return 1
     fi
@@ -3148,7 +3213,7 @@ certificate_renewal_choice() {
 }
 
 certificate_request_menu() {
-    local input domain
+    local input domain action=keep directory='' registered
     ui_sub '只要证书、暂时不配置反代时使用；以后给这个域名添加反代，会直接沿用这张证书。'
     ui_sub '已经添加了反代的域名不用在这里申请，Caddy 已自动处理。'
     ui_sub '前提：域名已解析到本机，80 或 443 端口能从公网访问。通配符证书请手动配置。'
@@ -3157,9 +3222,19 @@ certificate_request_menu() {
     [ -n "$(proxy_trim "$input")" ] || { ui_sub '已取消。'; return 0; }
     domain=$(proxy_normalize_domain "$input") || { printf '%s\n' "$domain"; return 1; }
     proxy_dns_hint "$domain"
-    certificate_renewal_choice && certificate_collect_choice "$domain" || return 1
+    certificate_renewal_choice || return 1
+    certificate_copy_registered "$domain"; registered=$?
+    [ "$registered" -le 1 ] || return 1
+    # 已经登记复制的不再问
+    if [ "$registered" = 1 ]; then
+        certificate_collect_choice "$domain" || return 1
+        if [ "$CERT_CHOICE" = yes ]; then
+            action=copy
+            [ "$CERT_DIRECTORY_IS_NEW" = 0 ] || directory=$CERT_CHOSEN_DIRECTORY
+        fi
+    fi
     certificate_request "$domain" "$CERT_RENEWAL_MODE" "$CERT_RENEWAL_DAYS" || return 1
-    certificate_after_proxy "$domain"
+    certificate_after_proxy "$domain" "$action" "$directory"
 }
 
 certificate_renewal_menu() {
@@ -4265,15 +4340,8 @@ ecaddy_cli() {
                         printf '复制目录已设置：%s（每个域名一个子目录）\n' "$path" ;;
                 copy)
                     domain=$(ecaddy_domain_arg cert "${args[0]:-}") || return $?
-                    if [ ! -e "$CERT_STATE_DIR/export-directory" ]; then
-                        certificate_error '还没有设置复制目录，请先运行：ecaddy cert dir <父目录>'; return 1
-                    fi
-                    register_certificate_export "$domain" || return 1
-                    rc=0
-                    sync_certificates "$domain" || rc=1
-                    install_certificate_sync_timer || rc=1
-                    printf '已开启 %s 的证书复制；证书签发或续签后会自动更新副本。\n' "$domain"
-                    return "$rc" ;;
+                    if ui_interactive; then certificate_copy_enable "$domain" yes
+                    else certificate_copy_enable "$domain" no; fi ;;
                 uncopy)
                     domain=$(ecaddy_domain_arg cert "${args[0]:-}") || return $?
                     unregister_certificate_export "$domain" &&

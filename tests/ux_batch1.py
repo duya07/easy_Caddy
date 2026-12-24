@@ -456,6 +456,103 @@ def uninstall_cancelled(c):
         check(p.returncode == code and tree(c) == before and not backups(c) and not order(c), answer, p)
 
 
+# A3/B3: copying is only ever cancelled explicitly; adding a proxy confirms the plan instead.
+def domains(c):
+    path = c.state / 'export-domains'
+    return path.read_text().split() if path.exists() else []
+
+
+def copying(c, *names):
+    (c.state / 'export-directory').write_text(str(c.root / 'export') + '\n')
+    (c.state / 'export-domains').write_text(''.join(x + '\n' for x in names))
+
+
+def menu(c, text):
+    return c.execute(['/bin/bash', c.suite.script], text)
+
+
+def copy_menu(c):
+    cert = c.certificate('alpha.test')
+    c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
+    # Domain, then only the directory: no y/N question in between.
+    p = menu(c, '5\n7\nalpha.test\n' + str(c.root / 'export') + '\n0\n0\n')
+    check(p.returncode == 0 and '复制一份给其它程序用吗' not in p.stdout, p)
+    check(domains(c) == ['alpha.test'] and (c.root / 'export/alpha.test/fullchain.pem').read_bytes() == cert.read_bytes(), p)
+    check((c.root / 'units/easy-caddy-cert-sync.timer').exists(), 'timer')
+    # Already enabled: one more sync, target shown, never cancelled whatever follows.
+    renewed = c.certificate('alpha.test', 80).read_bytes()
+    p = menu(c, '5\n7\nalpha.test\n\n\n0\n0\n')
+    check('alpha.test 已经开启复制，不用重复设置。' in p.stdout and str(c.root / 'export/alpha.test') in p.stdout, p)
+    check(domains(c) == ['alpha.test'] and (c.root / 'export/alpha.test/fullchain.pem').read_bytes() == renewed, p)
+    p = menu(c, '5\n8\nalpha.test\n0\n0\n')
+    check(domains(c) == [] and '复制登记已取消' in p.stdout, p)
+
+
+def copy_command(c):
+    c.certificate('alpha.test')
+    p = c.cli('cert', 'copy', 'alpha.test')
+    check(p.returncode == 1 and p.stderr == '错误：还没有设置复制目录，请先运行：ecaddy cert dir <父目录>\n' and p.stdout == '', p)
+    check(not domains(c), 'registered without directory')
+    copying(c)
+    p = c.cli('cert', 'copy', 'alpha.test')
+    check(p.returncode == 0 and p.stdout.endswith('已开启 alpha.test 的证书复制；证书签发或续签后会自动更新副本。\n'), p)
+    p = c.cli('cert', 'copy', 'alpha.test')
+    check(p.returncode == 0 and 'alpha.test 已经开启复制，不用重复设置。' in p.stdout and domains(c) == ['alpha.test'], p)
+    check(c.cli('cert', 'uncopy', 'alpha.test').returncode == 0 and domains(c) == [], 'uncopy')
+
+
+def request_keeps_copy(c):
+    copying(c, 'alpha.test')
+    p = menu(c, '5\n3\nalpha.test\n\n\n0\n0\n')
+    check('复制一份给其它程序用吗' not in p.stdout and 'alpha.test {' in c.config.read_text(), p)
+    check(domains(c) == ['alpha.test'], domains(c))
+    # A domain that is not registered is still asked, and Enter means no.
+    p = menu(c, '5\n3\nbeta.test\n\n\n\n0\n0\n')
+    check('复制一份给其它程序用吗' in p.stdout and domains(c) == ['alpha.test'], p)
+
+
+CONFIRM_ADD, CONFIRM_EDIT = '确认添加？[Y/n，回车=添加]：', '确认修改？[Y/n，回车=修改]：'
+
+
+def add_flow(c):
+    before = c.config.read_bytes()
+    for answer, text in [('n\n', '已取消，没有改动。'), ('NO\n', '已取消，没有改动。'), ('', '已取消')]:
+        p = c.call('proxy_wizard any', 'alpha.test\n18080\n' + answer)
+        check(p.returncode == 1 and CONFIRM_ADD in p.stdout and text in p.stdout, p)
+        check(c.config.read_bytes() == before and c.registry.read_text() == '', 'changed after cancelling')
+    p = c.call('proxy_wizard any', 'alpha.test\n18080\n\n')
+    check(p.returncode == 0 and '复制一份给其它程序用吗' not in p.stdout, p)
+    check(p.stdout.index('将要生效') < p.stdout.index(CONFIRM_ADD) < p.stdout.index('配置成功'), p.stdout)
+    check('  要把证书给其它程序用：证书管理 → 7。\n' in p.stdout, p.stdout)
+    check(c.registry.read_text() == 'alpha.test -> http://127.0.0.1:18080\n' and not domains(c), 'registry')
+
+
+def edit_flow(c):
+    check(c.call('apply_reverse_proxy alpha.test http://127.0.0.1:18080').returncode == 0, 'fixture')
+    before = (c.config.read_bytes(), c.registry.read_bytes())
+    for function, head in [('proxy_wizard any', 'alpha.test\ny\n18081\n'), ('proxy_edit_wizard', '1\n18081\n')]:
+        for answer in ['n\n', '']:
+            p = c.call(function, head + answer)
+            check(p.returncode == 1 and CONFIRM_EDIT in p.stdout and '已取消' in p.stdout, p)
+            check((c.config.read_bytes(), c.registry.read_bytes()) == before, 'changed after cancelling')
+        p = c.call(function, head + '\n')
+        check(p.returncode == 0 and c.registry.read_text() == 'alpha.test -> http://127.0.0.1:18081\n', p)
+        check(c.call('apply_reverse_proxy alpha.test http://127.0.0.1:18080 replace').returncode == 0, 'reset')
+
+
+def same_session(c):
+    """Answers given earlier in one menu session must not decide what a later action does."""
+    copying(c, 'copied.test')
+    c.certificate('copied.test')
+    p = menu(c, '5\n3\nonly.test\n\n\n\n0\n'            # request a certificate, no copy
+             '1\ncopied.test\n18080\n\n1\nplain.test\n18081\n\n0\n')
+    check(p.returncode == 0 and p.stdout.count('反向代理配置成功') == 2, p)
+    check(domains(c) == ['copied.test'] and (c.root / 'export/copied.test/fullchain.pem').exists(), domains(c))
+    # Same with "copy" answered first: the next plain proxy must not be registered.
+    p = menu(c, '5\n3\nwanted.test\n\n\ny\n0\n1\nother.test\n18082\n\n0\n')
+    check('反向代理配置成功' in p.stdout and domains(c) == ['copied.test', 'wanted.test'], p, domains(c))
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -469,7 +566,13 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('b5-backup-contents-and-manifest', backup_contents),
          ('b5-backup-failure-stops-uninstall', uninstall_backup_failure),
          ('b5-apt-failure-keeps-state-and-services', uninstall_apt_failure),
-         ('b5-uninstall-needs-yes', uninstall_cancelled)]
+         ('b5-uninstall-needs-yes', uninstall_cancelled),
+         ('a3-menu-enables-copy-without-asking-again', copy_menu),
+         ('a3-command-output-and-exit-status-kept', copy_command),
+         ('a3-certificate-request-never-cancels-copy', request_keeps_copy),
+         ('b3-add-confirms-plan-and-skips-copy-question', add_flow),
+         ('b3-edit-and-replace-confirm', edit_flow),
+         ('b3-earlier-answers-do-not-leak', same_session)]
 
 
 def main():

@@ -1034,7 +1034,7 @@ def proxy(c, entry, choice, phase='normal'):
     elif choice == 'new-yes':
         stdin = DOMAIN + '\n' + upstream + '\ny\n' + str(c.dest) + '\n'
     elif choice == 'no':
-        stdin = DOMAIN + '\n' + upstream + '\nn\n'
+        stdin = DOMAIN + '\n' + upstream + '\ny\n'
     elif choice == 'default-no':
         stdin = DOMAIN + '\n' + upstream + '\n\n'
     elif choice == 'eof-domain':
@@ -1044,12 +1044,12 @@ def proxy(c, entry, choice, phase='normal'):
     elif choice == 'eof-choice':
         stdin = DOMAIN + '\n' + upstream + '\n'
     elif choice == 'eof-directory':
-        stdin = DOMAIN + '\n' + upstream + '\ny\n'
+        stdin = ''
     elif choice == 'invalid-directory':
-        stdin = DOMAIN + '\n' + upstream + '\ny\n/etc\n'
+        stdin = '/etc\n'
     elif choice == 'existing-no':
         c.state_fixture((DOMAIN, OTHER))
-        stdin = DOMAIN + '\n' + upstream + '\nn\n'
+        stdin = DOMAIN + '\n' + upstream + '\n\n'
     elif choice == 'duplicate':
         c.registry.write_bytes(c.original_registry + (DOMAIN + ' -> http://127.0.0.1:18081\n').encode())
         c.original_registry = c.registry.read_bytes()
@@ -1060,7 +1060,15 @@ def proxy(c, entry, choice, phase='normal'):
     c.env['TEST_FAULT'] = phase if phase != 'normal' else ''
     # Exercise the actual existing proxy entry, including legacy no/EOF behavior.
     # Assertions on certificate state prove missing integration independently.
-    driver = c.driver(function, [function])
+    # Copying is a separate step since 1.2.0: add the proxy, then enable the copy.
+    enable = 'certificate_copy_enable ' + q(DOMAIN) + ' yes'
+    if choice in ['saved-yes', 'new-yes']:
+        body = function + ' && ' + enable
+    elif choice in ['eof-directory', 'invalid-directory']:
+        body = enable
+    else:
+        body = function
+    driver = c.driver(body, [function, 'certificate_copy_enable'])
     result = c.execute(['bash', driver], stdin)
     c.require(result.returncode != 125, 'reverse-proxy certificate integration interfaces are absent')
     cancelled = choice.startswith('eof-') or choice in ['invalid-directory', 'duplicate'] or phase in ['validate', 'reload-once']
@@ -1088,7 +1096,7 @@ def proxy(c, entry, choice, phase='normal'):
     else:
         no_worker(c)
         if choice == 'existing-no':
-            c.require((c.state / 'export-domains').read_text().splitlines() == [OTHER], 'no on existing domain failed to opt it out/preserved other domains')
+            c.require((c.state / 'export-domains').read_text().splitlines() == [DOMAIN, OTHER], 'adding a proxy must never cancel an existing copy registration')
         else:
             c.require(settings(c) == before, 'no/default-no changed export state')
 
