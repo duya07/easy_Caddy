@@ -11,6 +11,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -524,6 +525,11 @@ def undo_asks_first(c):
         check(code == 1 and '已取消' in out and both(c) == before, out)
     p = menu(c, '18\n\n0\n')
     check('✓ 已撤销：添加 alpha.test' in p.stdout and both(c) != before, p)
+    # Somebody edits the file while the question is on screen.
+    add_site(c)
+    p = c.call('ui_confirm() { printf "# meanwhile\\n" >> "$CADDYFILE"; }; undo_last')
+    check(p.returncode == 1 and '上次改动之后，配置又有变化，不能自动撤销。' in p.stdout, p)
+    check(c.config.read_text().endswith('# meanwhile\n') and 'alpha.test' in c.config.read_text() and 'alpha.test' in c.registry.read_text(), 'kept')
 
 
 def undo_menu_hint(c):
@@ -799,6 +805,9 @@ def restore_refuses(c):
             'no Caddyfile': drop('config/Caddyfile'), 'no manifest': lambda m: m[1:]}.items():
         repack(output, bad, change)
         refused(label)
+        # Decided from the listing: nothing of it may reach the disk first.
+        p = c.call('rm -rf "$UX_ROOT/unpack"; mkdir "$UX_ROOT/unpack"; cd "$UX_ROOT/home" && restore_unpack bad.tar.gz "$UX_ROOT/unpack"')
+        check(p.returncode == 1 and not (c.root / 'unpack/files').exists(), label, 'unpacked before it was refused', p)
     for label, change in {'changed content': content, 'extra file': add(base + '/config/x'), 'missing file': drop('registry')}.items():
         with tarfile.open(output) as archive:
             original = archive.extractfile('MANIFEST').read()
@@ -842,6 +851,11 @@ def restore_live_links(c):
         check(exact(c) == before and elsewhere.lstat().st_ino == there and backups(c) == [output], name)
         (c.root / name).unlink()
         elsewhere.rename(c.root / name)
+    # The same when the link appears while the question is on screen.
+    p = c.call('ui_read() { mv "$UX_ROOT/config/sites with space" "$UX_ROOT/elsewhere"; '
+               'ln -s "$UX_ROOT/elsewhere" "$UX_ROOT/config/sites with space"; printf -v "$1" y; }; restore_from ' + shlex.quote(str(output)))
+    check(p.returncode == 1 and '是链接，和备份里的不一样，没有恢复。' in p.stdout, p)
+    check(c.config.read_text().endswith('later.test {\n    respond "later"\n}\n') and backups(c) == [output], 'nothing replaced')
 
 
 def restore_owner_names(c):
