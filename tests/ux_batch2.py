@@ -690,6 +690,18 @@ def change_everything(c):
     return exact(c)
 
 
+def without_caddy(c):
+    """Caddy may really be installed on the test host, so removing the fixture's copy is not enough."""
+    (c.root / 'bin/caddy').unlink(missing_ok=True)
+    tools = c.root / 'tools'
+    tools.mkdir()
+    for directory in ['/usr/bin', '/bin']:
+        for tool in Path(directory).iterdir():
+            if tool.name != 'caddy' and not (tools / tool.name).is_symlink():
+                (tools / tool.name).symlink_to(tool)
+    c.env['PATH'] = f'{c.root / "bin"}:{tools}'
+
+
 def restore(c, path, *options):
     return c.cli('restore', path, *(options or ['-y']))
 
@@ -835,7 +847,7 @@ def restore_refuses(c):
     refused('link to a good backup')
     bad.unlink()
     refused('directory', path=c.root / 'home')
-    (c.root / 'bin/caddy').unlink()
+    without_caddy(c)
     refused('no Caddy', '! 请先安装 Caddy：ecaddy install', output)
 
 
@@ -1096,6 +1108,7 @@ def uninstall_then_restore(c):
     backup = backups(c)[0]
     check('\n  重装后可以恢复：ecaddy restore ' + str(backup) + '\n' in p.stdout, p)
     check(not (c.root / 'config').exists() and not c.registry.exists() and not (c.root / 'worker/easyCaddy.sh').exists(), 'uninstalled')
+    without_caddy(c)
     p = restore(c, backup)
     check(p.returncode == 1 and '请先安装 Caddy：ecaddy install' in p.stdout and not (c.root / 'config').exists(), p)
     (c.root / 'bin/caddy').symlink_to(c.suite.caddy)
@@ -1220,7 +1233,7 @@ def doctor_service_and_config(c):
                         'ca.test {\n    acme_server\n}\n')
     doctor(c, 0, '✓ Caddyfile 没有写错')
     c.config.write_text(good)
-    (c.root / 'bin/caddy').unlink()
+    without_caddy(c)
     out = doctor(c, 1, '! 没有安装 Caddy', '处理：ecaddy install')
     check(out.count('\n') == 5, out)
     keep.close()
