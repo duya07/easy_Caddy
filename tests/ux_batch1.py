@@ -353,8 +353,21 @@ def install_success(c):
     check(not (c.root / 'asked.trace').exists(), 'gpg must never ask')
 
 
+def without_caddy(c):
+    """Caddy may really be installed on the test host, so removing the fixture's copy is not enough."""
+    (c.root / 'bin/caddy').unlink(missing_ok=True)
+    tools = c.root / 'tools'
+    tools.mkdir()
+    for directory in ['/usr/bin', '/bin']:
+        for tool in Path(directory).iterdir():
+            if tool.name != 'caddy' and not (tools / tool.name).is_symlink():
+                (tools / tool.name).symlink_to(tool)
+    c.env['PATH'] = f'{c.root / "bin"}:{tools}'
+
+
 def install_failures(c):
     package_tools(c)
+    without_caddy(c)
     keyring, listing = c.root / 'keyring.gpg', c.root / 'caddy.list'
     for fault in ['update1', 'tools', 'key-download', 'key-empty', 'gpg', 'list-download', 'list-empty', 'update2', 'caddy', 'missing']:
         keyring.write_text('OLD KEY')
