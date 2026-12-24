@@ -1380,8 +1380,7 @@ certificate_context_certificates() {
     root=$(certificate_storage_root) || return 1
     printf '\n已有证书：\n'
     local -a candidates
-    mapfile -d '' -t candidates < <(certificate_candidates "$root")
-    wait "$!" || return 1
+    nul_records_read candidates certificate_candidates "$root" || return 1
     for cert in "${candidates[@]}"; do
         count=$((count+1)); subject=${cert%/*}; subject=${subject##*/}
         expiry=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null) || { printf '  %s：证书无法读取，请查看详细信息。\n' "$subject"; continue; }
@@ -2296,6 +2295,21 @@ function certificate_pair_valid() {
     printf '%s %s\n' "$after" "$before"
 }
 
+# nul_records_read <数组名> <命令…>：读取命令输出的 NUL 分隔记录
+# 子进程把退出码作为最后一条记录带回；不用 wait 取进程替换的状态，它会偶发取不到。
+# 没有结束记录（子进程中途退出）或退出码非 0 都返回 1，并清空数组。
+function nul_records_read() {
+    local -n __nul_records=$1
+    local __nul_count
+    shift
+    mapfile -d '' -t __nul_records < <("$@"; printf 'exit=%s\0' "$?")
+    __nul_count=${#__nul_records[@]}
+    if [ "$__nul_count" -eq 0 ] || [ "${__nul_records[__nul_count-1]}" != 'exit=0' ]; then
+        __nul_records=(); return 1
+    fi
+    __nul_records=("${__nul_records[@]:0:__nul_count-1}")
+}
+
 function certificate_candidates() {
     local root=$1 domain=${2:-} cert subject issuer
     [ -e "$root" ] || return 0
@@ -2308,8 +2322,7 @@ function certificate_candidates() {
     }
     # 固定三层，保持 subject 路径和 PEM basename 一致；不经过账户或 CA 目录。
     local -a candidates
-    mapfile -d '' -t candidates < <(find "$root/certificates" -mindepth 3 -maxdepth 3 -name '*.crt' -print0)
-    wait "$!" || { certificate_error '证书目录遍历失败。'; return 1; }
+    nul_records_read candidates find "$root/certificates" -mindepth 3 -maxdepth 3 -name '*.crt' -print0 || { certificate_error '证书目录遍历失败。'; return 1; }
     for cert in "${candidates[@]}"; do
         subject=${cert%/*}; subject=${subject##*/}
         issuer=${cert%/*}; issuer=${issuer%/*}; issuer=${issuer##*/}
@@ -2346,8 +2359,7 @@ function certificate_sync_domain() {
     local domain=$1 root=$2 dest=$3 cert key times after before selected='' selected_key='' best_after=0 best_before=0 found=0
     local old=$dest/$domain stage rollback meta cert_hash key_hash mode owner group
     local -a candidates
-    mapfile -d '' -t candidates < <(certificate_candidates "$root" "$domain")
-    wait "$!" || { certificate_log "$domain" 'error' '无法发现证书，旧副本保留。'; return 1; }
+    nul_records_read candidates certificate_candidates "$root" "$domain" || { certificate_log "$domain" 'error' '无法发现证书，旧副本保留。'; return 1; }
     for cert in "${candidates[@]}"; do
         found=1; key=${cert%.crt}.key
         times=$(certificate_pair_valid "$cert" "$key" "$domain") || continue
@@ -2450,8 +2462,7 @@ function certificate_technical_details() {
     root=$(certificate_storage_root) || return 1
     printf 'Caddy storage：%s\n' "$root"
     local -a candidates
-    mapfile -d '' -t candidates < <(certificate_candidates "$root")
-    wait "$!" || return 1
+    nul_records_read candidates certificate_candidates "$root" || return 1
     for cert in "${candidates[@]}"; do
         count=$((count+1)); subject=${cert%/*}; subject=${subject##*/}; key=${cert%.crt}.key
         issuer=${cert%/*}; issuer=${issuer%/*}; issuer=${issuer##*/}
@@ -2481,8 +2492,7 @@ function list_certificates() {
     root=$(certificate_storage_root) || return 1
     registered_domains=$(certificate_read_domains) || return 1
     known=$(certificate_available_domains nolog) || return 1
-    mapfile -d '' -t candidates < <(certificate_candidates "$root")
-    wait "$!" || return 1
+    nul_records_read candidates certificate_candidates "$root" || return 1
     domains=$known
     for cert in "${candidates[@]}"; do
         subject=${cert%/*}; subject=${subject##*/}
@@ -2783,8 +2793,7 @@ certificate_automation_read() {
 certificate_select_pair() {
     local root=$1 domain=$2 cert times expires starts best='' best_end=0 best_start=0
     local -a choices
-    mapfile -d '' -t choices < <(certificate_candidates "$root" "$domain")
-    wait "$!" || return 1
+    nul_records_read choices certificate_candidates "$root" "$domain" || return 1
     local fixed rule fixed_file
     if rule=$(certificate_automation_read "$domain") && [[ "$rule" = 'off 0 fixed' ]]; then
         fixed=$(dirname -- "$CADDYFILE")/easy-caddy-fixed/$domain
@@ -3457,8 +3466,7 @@ _cb_collect_domains() {
   local root="$1" registered="$2" available="$3"
   local -a cands=()
   local cand_domains="" p d
-  mapfile -d '' -t cands < <(certificate_candidates "$root")
-  wait "$!" || return 1
+  nul_records_read cands certificate_candidates "$root" || return 1
   if [ "${#cands[@]}" -gt 0 ]; then
     for p in "${cands[@]}"; do
       [ -z "$p" ] && continue
