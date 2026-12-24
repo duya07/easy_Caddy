@@ -2,9 +2,11 @@
 """Isolated Linux acceptance for the port hint, static sites, redirects, adoption and the main menu."""
 import argparse
 import base64
+import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import subprocess
@@ -12,7 +14,7 @@ import sys
 
 sys.dont_write_bytecode = True
 from ux_batch1 import Suite, add_site, check, columns, copying  # noqa: E402
-from ux_batch2 import (LOCAL, PASSWORD, auth, auth_block, diff, doctor, exact, healthy, policy_block, proxy, restore, running_caddy,  # noqa: E402
+from ux_batch2 import (HASH, LOCAL, PASSWORD, auth, auth_block, diff, doctor, exact, healthy, policy_block, proxy, restore, running_caddy,  # noqa: E402
                        served, sockets, wait)
 
 
@@ -774,7 +776,7 @@ def site_menus(c):
 
 def browse_numbers(c):
     mixed(c)
-    ask, page = '输入编号管理，回车返回：', '请选择：'
+    ask, page = '接管手写站点，回车返回：', '请选择：'
     code, text = c.terminal_call('proxy_browse_menu', [(ask, '4\n'), (ask, '1\n'), (page, '0\n'), (ask, '2\n'), (page, '0\n'), (ask, '3\n'), (page, '5\n'), ('按回车返回', '\n'), (page, '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
     check(code == 0 and '请输入 1-3 之间的编号。' in text, text)
     order = [text.index(x) for x in ['1  更换后端', '1  更换目录', '1  更换网址']]
@@ -890,6 +892,200 @@ def old_version(c):
             check(p.returncode != 0 and (c.config.read_bytes(), c.registry.read_bytes()) == before, args, p)
 
 
+# L: handwritten proxies can be handed over to the script.
+HOST = '    reverse_proxy https://up.example.com {\n        header_up Host {upstream_hostport}\n    }\n'
+# What is written by hand, the line that replaces it (None: nothing changes), and the address that is registered.
+FORMS = [('localhost:3000', 'http://localhost:3000', 'http://localhost:3000'), ('127.0.0.1:3000', 'http://127.0.0.1:3000', 'http://127.0.0.1:3000'),
+         ('[::1]:3000', 'http://[::1]:3000', 'http://[::1]:3000'), (':3000', 'http://127.0.0.1:3000', 'http://127.0.0.1:3000'),
+         ('http://127.0.0.1:3000', None, 'http://127.0.0.1:3000'), ('http://localhost:3000', None, 'http://localhost:3000'), ('https://localhost:3000', None, 'https://localhost:3000')]
+MANUAL = '    encode gzip   \n\n    # mine\n    header X-A "b c"\n    log\n    basic_auth /admin/* {\n        me ' + HASH + '\n    }\n'
+
+
+def handwritten(c, body, domain='alpha.test'):
+    if not hasattr(c, 'top'):
+        c.top = c.config.read_text()
+        c.tool('curl', 'exit 0')
+    c.config.write_text(c.top + 'before.test {\n    respond "before"\n}\n' + domain + ' {\n' + body + '}\nafter.test {\n    respond "after"\n}\n')
+    c.registry.write_text(f'keep.test -> {LOCAL}\n')
+
+
+def loaded(c):
+    p = subprocess.run([str(c.suite.caddy), 'adapt', '--adapter', 'caddyfile', '--config', str(c.config)], capture_output=True, text=True, timeout=20)
+    check(p.returncode == 0, p, c.config.read_text())
+    return json.loads(p.stdout)
+
+
+def adopt_forms(c):
+    """Only the one line changes, whatever surrounds it and however the file is formatted; Caddy still does the same."""
+    for old, new, address in FORMS:
+        for change in [lambda: None, lambda: fmt_only(c), lambda: crlf(c)]:
+            handwritten(c, MANUAL + f'    reverse_proxy {old}\n    header X-Z z\n')
+            change()
+            saved, before = c.config.read_bytes(), loaded(c)
+            p = c.cli('adopt', 'alpha.test', stdin='\n')
+            check(p.returncode == 0 and f'  接管后，可以用脚本改后端、设密码、删除这个站点。\n  alpha.test  →  {address}\n' in p.stdout and '  ✓ 已接管：alpha.test\n' in p.stdout, old, p)
+            if new:
+                check(f'  会改这一行：\n    - reverse_proxy {old}\n    + reverse_proxy {new}\n  其它内容不动。\n' in p.stdout and 'Caddyfile 不用改' not in p.stdout, p)
+            else:
+                check('  Caddyfile 不用改。\n' in p.stdout and '会改这一行' not in p.stdout, p)
+            wanted = saved.replace(b'reverse_proxy ' + old.encode(), b'reverse_proxy ' + (new or old).encode())
+            check(c.config.read_bytes() == wanted and c.registry.read_text() == f'keep.test -> {LOCAL}\nalpha.test -> {address}\n', old, c.config.read_bytes())
+            check(old == ':3000' or loaded(c) == before, 'same behaviour', old)
+            p = c.cli('undo', '-y')
+            check(p.returncode == 0 and '✓ 已撤销：接管 alpha.test\n' in p.stdout and c.config.read_bytes() == saved and c.registry.read_text() == f'keep.test -> {LOCAL}\n', p)
+    # Another server: only when it is already written the way the script does it.
+    for change in [lambda: None, lambda: fmt_only(c), lambda: crlf(c)]:
+        handwritten(c, '    encode gzip\n' + HOST)
+        change()
+        saved = c.config.read_bytes()
+        p = c.cli('adopt', 'ALPHA.test', '-y')
+        check(p.returncode == 0 and '  Caddyfile 不用改。\n' in p.stdout and c.config.read_bytes() == saved and c.registry.read_text().endswith('\nalpha.test -> https://up.example.com\n'), p)
+
+
+def adopted_is_managed(c):
+    """After that it is an ordinary proxy: change, password, listing; the other bytes stay."""
+    extra = '\tencode gzip   \n\n\t# mine\n\theader X-A "b c"\n'
+    for line in ['\treverse_proxy\tlocalhost:3000  \n', '\treverse_proxy http://127.0.0.1:3000\n']:
+        handwritten(c, extra + line + '\tlog\n')
+        text = c.config.read_text()
+        check(c.cli('adopt', 'alpha.test', '-y').returncode == 0, line)
+        adopted = c.config.read_text()
+        check(adopted.split('\treverse_proxy')[0] == text.split('\treverse_proxy')[0] and adopted.split('\tlog\n')[1] == text.split('\tlog\n')[1], adopted)
+        p = c.cli('edit', 'alpha.test', '18081')
+        check(p.returncode == 0 and c.config.read_text() == re.sub(r'\treverse_proxy.*\n', '\treverse_proxy http://127.0.0.1:18081\n', text), p, c.config.read_text())
+        edited = c.config.read_text()
+        check(auth(c, '--user', 'me').returncode == 0 and '已设置，用户名 me' in c.cli('info', 'alpha.test').stdout, 'password')
+        check(re.sub(r'(?s) *# easy-caddy-auth-begin.*?auth-end alpha.test\n', '', c.config.read_text()) == edited, c.config.read_text())
+        p = c.cli('ls')
+        check('（2 个）' in p.stdout and '手写的反代' not in p.stdout, p)
+        p = c.cli('adopt', 'alpha.test', '-y')
+        check(p.returncode == 1 and '  ! alpha.test 已经由脚本管理，不用接管。\n' in p.stdout, p)
+
+
+REASONS = {
+    'many': '一个站点写了多个域名', 'address': '地址里带端口、路径或通配符', 'import': '里面用了 import', 'several': '有不止一个反代，或反代写在 handle 里',
+    'extra': '反代带有额外设置', 'other': '后端是其它地址，接管会改变发给它的 Host', 'odd': '写法太特殊，脚本认不出来'}
+ONE = '    reverse_proxy localhost:3000\n'
+REFUSED = [('alpha.test, www.alpha.test', ONE, 'many'), ('alpha.test www.alpha.test', ONE, 'many'), ('alpha.test:8443', ONE, 'address'), ('*.alpha.test', ONE, 'address'), (':8080', ONE, 'address'),
+           ('alpha.test', '    import common\n' + ONE, 'import'), ('alpha.test', '    import common\n', 'import'), ('alpha.test', '    handle {\n        import common\n    }\n' + ONE, 'import'),
+           ('alpha.test', ONE + ONE, 'several'), ('alpha.test', '    handle {\n    ' + ONE + '    }\n', 'several'), ('alpha.test', ONE + '    route /x {\n    ' + ONE + '    }\n', 'several'),
+           ('alpha.test', '    reverse_proxy /api localhost:3000\n', 'extra'), ('alpha.test', '    @x path /a\n    reverse_proxy @x localhost:3000\n', 'extra'), ('alpha.test', '    reverse_proxy * localhost:3000\n', 'extra'),
+           ('alpha.test', '    reverse_proxy localhost:3000 localhost:3001\n', 'extra'), ('alpha.test', '    reverse_proxy localhost:3000 {\n        flush_interval -1\n    }\n', 'extra'),
+           ('alpha.test', '    reverse_proxy {\n        to localhost:3000\n    }\n', 'extra'), ('alpha.test', HOST.replace('    }\n', '        flush_interval -1\n    }\n'), 'extra'),
+           ('alpha.test', HOST.replace('{upstream_hostport}', 'x.example.com'), 'extra'),
+           ('alpha.test', '    reverse_proxy https://up.example.com\n', 'other'), ('alpha.test', '    reverse_proxy 192.0.2.7:80\n', 'other'), ('alpha.test', '    reverse_proxy app:3000\n', 'other'),
+           ('alpha.test', '    reverse_proxy 3000\n', 'odd'), ('alpha.test', '    reverse_proxy h2c://localhost:3000\n', 'odd'), ('alpha.test', '    reverse_proxy {env.APP}\n', 'odd'), ('alpha.test', '    reverse_proxy unix//run/app.sock\n', 'odd'),
+           ('alpha.test', '    reverse_proxy localhost:3000 # mine\n', 'odd'), ('alpha.test', '    reverse_proxy "localhost:3000"\n', 'odd'), ('alpha.test', '    reverse_proxy \\\n        localhost:3000\n', 'odd'),
+           ('alpha.test', '    "reverse_proxy" localhost:3000\n', 'odd'), ('alpha.test', ONE + '    "reverse_proxy" localhost:3001\n', 'several'), ('http://alpha.test', ONE, 'odd'), ('{$SITE:alpha.test}', ONE, 'odd'),
+           ('alpha.test', ONE + '    respond <<X\n        hi\n        X\n', 'odd')]
+
+
+def adopt_refused(c):
+    head = '(common) {\n    encode gzip\n}\n'
+    for name, body, reason in REFUSED:
+        handwritten(c, body, name)
+        c.config.write_text(c.config.read_text().replace('before.test {', head + 'before.test {'))
+        before = exact(c)
+        p = c.cli('adopt')
+        check(p.returncode == 0 and '没有可以接管的手写站点。\n\n  不能接管（1 个）\n   - ' + name.replace('test www', 'test, www') + '\n     ' + REASONS[reason] + '\n' in p.stdout, name, body, p)
+        unchanged(c, before, body)
+        if 'alpha.test' in name and name[0] not in '*{':
+            p = c.cli('adopt', 'alpha.test', '-y')
+            refused = '不能接管 alpha.test：' + REASONS[reason] + '。' if name in ('alpha.test', 'alpha.test, www.alpha.test', 'alpha.test www.alpha.test') else '没有找到这个手写的反代：alpha.test'
+            check(p.returncode == 1 and '  ! ' + refused + '\n' in p.stdout and '✓' not in p.stdout, name, body, p)
+            unchanged(c, before, body)
+    check({x[2] for x in REFUSED} == set(REASONS), 'every reason')
+    # A site from another file cannot be seen, so nothing may be changed.
+    handwritten(c, ONE)
+    c.config.write_text(c.config.read_text().replace('before.test {', 'import more/*\nbefore.test {'))
+    before = exact(c)
+    check('   - alpha.test\n     ' + REASONS['odd'] in c.cli('adopt').stdout and c.cli('adopt', 'alpha.test', '-y').returncode == 1, 'import at the top')
+    unchanged(c, before)
+
+
+def adopt_command(c):
+    check(c.cli('adopt', '-h').stdout == '用法：ecaddy adopt [你的域名]\n把 Caddyfile 里手写的反代交给脚本管理，之后可以改后端、设密码、删除。\n不写域名时，只列出哪些能接管，不会改动。\n', 'help')
+    check('\n  adopt [你的域名] ' in c.cli('-h').stdout.split('静态网站和跳转：')[0] and '你是不是想用：ecaddy adopt' in c.cli('adpt').stderr, 'overview')
+    p = c.cli('adopt')
+    check(p.returncode == 0 and p.stdout == '  没有可以接管的手写站点。\n', p)
+    handwritten(c, ONE)
+    c.config.write_text(c.config.read_text() + 'beta.test {\n' + HOST + '}\ntwo.test {\n' + ONE + ONE + '}\n' + 'static.test {\n' + static(web(c), 'static.test') + '}\n')
+    before = exact(c)
+    p = c.cli('adopt')
+    check(p.returncode == 0 and p.stdout == '  可以接管（2 个）\n   1  https://alpha.test\n       → localhost:3000\n   2  https://beta.test\n       → https://up.example.com\n\n'
+          '  不能接管（1 个）\n   - two.test\n     ' + REASONS['several'] + '\n', p)
+    for args, answer, code, message in [(['alpha.test'], 'n\n', 1, '已取消，没有改动。'), (['alpha.test'], '', 1, '输入结束，已取消。'), (['before.test', '-y'], '', 1, '  ! 没有找到这个手写的反代：before.test\n'),
+                                        (['nobody.test', '-y'], '', 1, '没有找到这个手写的反代：nobody.test'), (['static.test', '-y'], '', 1, 'static.test 已经由脚本管理，不用接管。'),
+                                        (['keep.test', '-y'], '', 1, 'keep.test 已经由脚本管理，不用接管。'), (['a.test', 'b.test'], '', 2, '最多一个参数：[你的域名]。'), (['a.test:80'], '', 1, '错误：你的域名不需要带端口（Caddy 自动使用 80/443）。\n')]:
+        p = c.cli('adopt', *args, stdin=answer)
+        check(p.returncode == code and message in p.stdout + p.stderr, args, p)
+        unchanged(c, before, args)
+    # A failed reload puts both files back.
+    c.tool('systemctl', '[ "$1" != reload ]')
+    p = c.cli('adopt', 'alpha.test', '-y')
+    after = exact(c)
+    check(p.returncode == 1 and '✓ 已接管' not in p.stdout and all(after[x] == before[x] for x in ['config/Caddyfile', 'registry']), p, diff(before, after))
+    # The original could not be loaded again either, so the material for repairing it by hand is kept.
+    kept = Path(re.search(r'恢复材料保留在：?\s*(/\S+)', p.stdout)[1])
+    check((kept / 'original.caddy').read_bytes() == c.config.read_bytes(), p)
+    shutil.rmtree(kept)
+
+
+def adopt_menus(c):
+    handwritten(c, ONE)
+    c.config.write_text(c.config.read_text() + 'two.test {\n' + ONE + ONE + '}\n')
+    ask, plain, pick, back = '输入编号管理，输入 m 接管手写站点，回车返回：', '输入编号管理，回车返回：', '输入编号接管，回车返回：', '按回车返回'
+    code, text = c.terminal_call('UI_MENU=1; proxy_browse_menu', [(ask, 'M\n'), (pick, '2\n'), (back, '\n'), (pick, '1\n'), ('回车=接管]：', '\n'), (back, '\n'), (back, '\n'), (ask, '2\n'), ('请选择：', '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
+    check(code == 0 and '请输入 1-1 之间的编号。' in text and '✓ 已接管：alpha.test\n  改错了可以撤销：ecaddy undo\n' in text and '1  更换后端' in text, text)
+    check('没有可以接管的手写站点。\n\n  不能接管（1 个）' in text, text)
+    # Without any handwritten proxy the prompt is the old one; without any managed one m still works.
+    handwritten(c, '    respond "x"\n')
+    code, text = c.terminal_call('proxy_browse_menu', [(plain, 'm\n'), (plain, '\n')], size=(60, 100))
+    check(code == 0 and '请输入 1-1 之间的编号。' in text and ' m ' not in text, text)
+    handwritten(c, ONE)
+    c.registry.write_text('')
+    code, text = c.terminal_call('ui_measure; proxy_browse_menu', [(ask, '1\n'), (ask, 'm\n'), (pick, '\n'), (ask, '\n')], size=(60, 44))
+    check(code == 0 and '请输入 m，或直接回车返回。' in text and '可以接管（1 个）' in text, text)
+    check(all(columns(x) <= 44 for x in text.split('接管手写站点\n  ──')[1].split('› ' + pick)[0].split('\n')), text)
+
+
+# Deleting a site that has more in it than the script wrote.
+WARNING = '  ! 这个站点里还有手写的内容，会一起删掉。\n'
+
+
+def delete_warning(c):
+    path = web(c)
+    own = {'proxy': proxy(LOCAL), 'remote': proxy('https://up.example.com'), 'static': static(path), 'redirect': redirect('https://new.example.com{uri}')}
+    waiting = '    # easy-caddy-certificate-policy-begin alpha.test\n    # Waiting for the first certificate before disabling renewal.\n    # easy-caddy-certificate-policy-end alpha.test\n'
+    c.tool('curl', 'exit 0')
+    top = c.config.read_text()
+
+    def attempt(kind, body, warned, change):
+        c.config.write_text(top + 'alpha.test {\n' + body + '}\n')
+        change()
+        address = {'proxy': LOCAL, 'remote': 'https://up.example.com'}.get(kind)
+        c.registry.write_text(f'alpha.test -> {address}\n' if address else '')
+        before = exact(c)
+        p = c.cli('rm', 'alpha.test', stdin='0\n')
+        check(p.returncode == 1 and p.stdout.count(WARNING) == warned and (not warned or p.stdout.index(WARNING) < p.stdout.index('  请选择' if '  请选择' in p.stdout else '请选择')), kind, body, p)
+        unchanged(c, before)
+        p = c.cli('rm', 'alpha.test', '-y')
+        check(p.returncode == 0 and p.stdout.count(WARNING) == warned and 'alpha.test' not in c.config.read_text(), kind, body, p)
+    changes = [lambda: None, lambda: fmt_only(c), lambda: crlf(c)]
+    for kind, body in own.items():
+        clean = [body, policy_block() + body, waiting + body] + ([policy_block() + auth_block() + body] if kind != 'redirect' else [])
+        for text in clean:
+            for change in changes:
+                attempt(kind, text, 0, change)
+        for more in ['    encode gzip\n', '    # a note\n', '    basic_auth {\n        me ' + HASH + '\n    }\n', '    tls internal\n']:
+            attempt(kind, body + more, 1, changes[0])
+            attempt(kind, more + body, 1, changes[1])
+    # Hidden inside the certificate section, or a changed proxy.
+    attempt('proxy', policy_block().replace('    tls {', '    respond /x "y"\n    tls {') + own['proxy'], 1, changes[0])
+    attempt('proxy', own['proxy'].replace('18080', '18081'), 1, changes[0])
+    attempt('static', own['static'].replace('file_server\n', 'file_server browse\n'), 1, changes[0])
+
+
 # Real Caddy.
 def fetch(https, path, domain='alpha.test', user=''):
     """One request with the path exactly as given."""
@@ -1003,6 +1199,12 @@ CASES = [('m-narrow-layout', narrow_home),
          ('k-doctor', site_doctor),
          ('k-backup-and-restore', site_restore),
          ('k-version-110-leaves-them-alone', old_version),
+         ('l-adopt-every-form', adopt_forms),
+         ('l-adopted-is-managed', adopted_is_managed),
+         ('l-refusals', adopt_refused),
+         ('l-command', adopt_command),
+         ('l-menus', adopt_menus),
+         ('l-delete-warns-about-manual-content', delete_warning),
          ('k-real-static-site', real_static),
          ('k-real-redirect', real_redirect)]
 

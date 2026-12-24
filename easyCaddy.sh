@@ -356,14 +356,19 @@ function caddy_site_span() {
     }
     function emit(value, quoted, finish, n, parts, j, target, addresses) {
         if (!quoted && value ~ /^<</) error("不支持 heredoc 多行内容，拒绝自动编辑。")
+        if (mode=="list" && depth>0 && substr(text,1,token_start-1) ~ /^[ \t\r]*$/) {
+            if (value=="import") imports++
+            if (value=="reverse_proxy" && depth==1) {top++; where=NR}
+            if (value=="reverse_proxy" && depth>1) nested++
+        }
         if (!quoted && value=="{") {
             if (depth==0) {
-                target=0; addresses=0
+                target=0; addresses=0; names=""
                 for (j=1;j<=headers;j++) {
                     if (header[j]=="import" || header[j] ~ /[{}]/) error("不能安全识别顶层 import 或动态地址。")
                     n=split(header[j],parts,",")
                     for (k=1;k<=n;k++) if (parts[k]!="") {
-                        addresses++
+                        addresses++; names=names (names=="" ? "" : ", ") parts[k]
                         if (host(parts[k])==wanted) target=1
                     }
                 }
@@ -373,20 +378,25 @@ function caddy_site_span() {
                     if (mode=="delete" && header[1] !~ /^(https?:\/\/)?[^/]+$/) error("不能安全删除带路径的站点。")
                     begin=header_start
                 }
-                deleting=target
+                deleting=target; many=addresses; top=nested=imports=where=0
                 headers=0
             }
             depth++
         } else if (!quoted && value=="}") {
             depth--
             if (depth<0) error("Caddyfile 块边界不完整。")
+            # 全局设置没有地址；(名称) 和 &(名称) 是可复用的片段，不是站点
+            if (mode=="list" && depth==0 && names!="" && names !~ /^&?\(/) print many, top, nested, imports, where, names
             if (depth==0 && deleting) {
                 if (substr(text,finish+1) !~ /^[ \t\r]*(#.*)?$/) error("目标结束行包含其他内容，拒绝编辑。")
                 end=line_end
                 deleting=0
             }
         } else if (depth==0) {
+            # 列出时，顶层 import 只占它自己那一行，不算进后面站点的地址
+            if (mode=="list" && headers && header[1]=="import" && header_line!=NR) headers=0
             if (headers==0) {
+                header_line=NR
                 if (substr(text,1,token_start-1) !~ /^[ \t\r]*$/) error("站点头与其他内容共用一行，拒绝编辑。")
                 header_start=offset
             }
@@ -433,6 +443,7 @@ function caddy_site_span() {
     END {
         if (quote!="" || depth!=0 || headers!=0) error("Caddyfile 词法/块边界不完整，未编辑。")
         if (bad) exit 2
+        if (mode=="list") exit 0
         if (mode=="check") { if (found) exit 10; exit 0 }
         if (found!=1) { error("未找到唯一目标站点，未编辑。"); exit 2 }
         if (mode=="lines") printf "%s", lines
@@ -1994,6 +2005,192 @@ site_menu() {
 }
 
 #--------------------------------------------
+# 接管手写站点：只接脚本自己也会这样写的反代；块里其它内容一个字都不改
+#--------------------------------------------
+# adopt_sites [Caddyfile]：列出还没由脚本管理、写了 reverse_proxy 或 import 的站点
+#   每行：地址数 顶层反代数 内层反代数 import 数 顶层反代的行号 地址…
+adopt_sites() {
+    local file=${1:-$CADDYFILE} count top nested imports line names domain
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 0
+    # 整个文件里有认不出的写法时也列出来，由 adopt_inspect 说明原因
+    caddy_site_span "$file" '' list 2>/dev/null | while read -r count top nested imports line names; do
+        [ "$((top + nested + imports))" -gt 0 ] || continue
+        if [ "$count" = 1 ] && domain=$(proxy_normalize_domain "$names"); then
+            proxy_registry_upstream "$domain" >/dev/null && continue
+            site_read "$domain" "$file"; [ "$SITE_KIND" = none ] || continue
+        fi
+        printf '%s\n' "$count $top $nested $imports $line $names"
+    done
+}
+
+# adopt_inspect <Caddyfile> <adopt_sites 的一行>：能接管返回 0，否则原因放在 ADOPT_REASON
+#   ADOPT_DOMAIN 域名，ADOPT_LINE 反代在第几行，ADOPT_OLD 原来的一行，ADOPT_UPSTREAM 接管后的后端
+adopt_inspect() {
+    local file=$1 count top nested imports names text word more new local_host='(localhost|127\.0\.0\.1|\[::1\])' port='[1-9][0-9]{0,4}'
+    read -r count top nested imports ADOPT_LINE names <<< "$2"
+    ADOPT_DOMAIN=$names ADOPT_OLD='' ADOPT_UPSTREAM='' ADOPT_REASON=''
+    if [ "$count" != 1 ]; then ADOPT_REASON='一个站点写了多个域名'; return 1; fi
+    text=${names#[Hh][Tt][Tt][Pp][Ss]://}
+    if [[ "$text" != *'{'* && "$text" != *://* ]] && { [[ "$text" == *[/*]* ]] || [[ "$text" =~ ^([^:]*|\[.*\]):[0-9-]*$ ]]; }; then
+        ADOPT_REASON='地址里带端口、路径或通配符'; return 1
+    fi
+    ADOPT_REASON='写法太特殊，脚本认不出来'
+    [[ "$text" != *://* ]] && ADOPT_DOMAIN=$(proxy_normalize_domain "$text") || { ADOPT_DOMAIN=$names; return 1; }
+    if [ "$imports" != 0 ]; then ADOPT_REASON='里面用了 import'; return 1; fi
+    if [ "$top" != 1 ] || [ "$nested" != 0 ]; then ADOPT_REASON='有不止一个反代，或反代写在 handle 里'; return 1; fi
+    caddy_site_span "$file" "$ADOPT_DOMAIN" delete >/dev/null 2>&1 || return 1
+    text=$(proxy_trim "$(sed -n "${ADOPT_LINE}p" -- "$file")")
+    read -r word new more <<< "$text"
+    [ "$word" = reverse_proxy ] || return 1
+    if [ -n "$more" ]; then
+        [[ "$more" != '#'* ]] || return 1
+        ADOPT_REASON='反代带有额外设置'
+        # 其它地址：必须已经和脚本的写法一样
+        [ "$more" = '{' ] && validate_remote_upstream "$new" >/dev/null && ! upstream_is_loopback "$new" &&
+            proxy_replace_backend "$file" /dev/null "$ADOPT_DOMAIN" "$new" "$new" || return 1
+        ADOPT_UPSTREAM=$new ADOPT_REASON=''; return 0
+    fi
+    if [ "$new" = '{' ] || [[ "$new" == [/@*]* ]]; then ADOPT_REASON='反代带有额外设置'; return 1; fi
+    if [[ "$new" =~ ^$local_host:$port$ ]]; then new=http://$new
+    elif [[ "$new" =~ ^:$port$ ]]; then new=http://127.0.0.1$new
+    elif [[ "$new" =~ ^https?://$local_host(:$port)?$ ]]; then :
+    else
+        # 能认出来的其它地址单独说明；裸端口、带路径、h2c://、占位符等都算特殊写法
+        [[ "$new" == *://* ]] || new=http://$new
+        [[ ! "$new" =~ ^http://($local_host|[0-9]*)$ ]] && validate_remote_upstream "$new" >/dev/null &&
+            ! upstream_is_loopback "$new" && ADOPT_REASON='后端是其它地址，接管会改变发给它的 Host'
+        return 1
+    fi
+    validate_remote_upstream "$new" >/dev/null || return 1
+    [ "$text" = "reverse_proxy $new" ] || ADOPT_OLD=$text
+    ADOPT_UPSTREAM=$new ADOPT_REASON=''
+}
+
+# caddy_same_config <文件> <文件>：转换成 JSON 后是否完全相同
+#   复制到 Caddyfile 旁边再转换，里面的相对路径才对得上
+caddy_same_config() (
+    local copy first second
+    copy=$(sudo mktemp "$(dirname -- "$CADDYFILE")/.easy-caddy-validate.XXXXXX") || return 1
+    trap 'sudo rm -f -- "$copy"' EXIT
+    cat -- "$1" > "$copy" && first=$(caddy_config_json "$copy") &&
+        cat -- "$2" > "$copy" && second=$(caddy_config_json "$copy") && [ -n "$first" ] && [ "$first" = "$second" ]
+)
+
+# adopt_candidate <输入> <输出>：按 adopt_inspect 的结果生成候选；接管后实际连接的地址不能变
+adopt_candidate() {
+    local begin end
+    if [ -z "$ADOPT_OLD" ]; then cat -- "$1" > "$2"; return; fi
+    begin=$(head -n "$((ADOPT_LINE - 1))" -- "$1" | wc -c) && end=$(head -n "$ADOPT_LINE" -- "$1" | wc -c) || return 1
+    printf '    reverse_proxy %s\n' "$ADOPT_UPSTREAM" | caddy_replace_lines "$1" "$begin" "$end" > "$2" || return 1
+    # :3000 只连得到 IPv4，写成 127.0.0.1:3000 行为不变，但 JSON 不同
+    [[ "$ADOPT_OLD" =~ ^reverse_proxy[[:space:]]+:[0-9]+$ ]] || caddy_same_config "$1" "$2"
+}
+
+# adopt_site <域名> [yes]
+adopt_site() (
+    local domain=$1 confirm=${2:-ask} work entry found=no
+    if site_known "$domain"; then ui_warn "$domain 已经由脚本管理，不用接管。"; return 1; fi
+    work=$(mktemp -d) || return 1
+    trap 'sudo rm -rf -- "$work"' EXIT
+    caddy_prepare_transaction "$work" || return 1
+    while IFS= read -r entry; do
+        adopt_inspect "$work/original.caddy" "$entry"
+        case ", ${entry#* * * * * }, " in *", $domain, "*) found=yes ;; esac
+        [ "$ADOPT_DOMAIN" != "$domain" ] || found=yes
+        [ "$found" = no ] || break
+    done < <(adopt_sites "$work/original.caddy")
+    if [ "$found" = no ]; then ui_warn "没有找到这个手写的反代：$domain"; return 1; fi
+    if [ -z "$ADOPT_REASON" ] && { ! adopt_candidate "$work/original.caddy" "$work/candidate.caddy" ||
+        ! proxy_replace_backend "$work/candidate.caddy" /dev/null "$domain" "$ADOPT_UPSTREAM" "$ADOPT_UPSTREAM"; }; then
+        ADOPT_REASON='写法太特殊，脚本认不出来'
+    fi
+    if [ -n "$ADOPT_REASON" ]; then ui_warn "不能接管 $domain：$ADOPT_REASON。"; return 1; fi
+    ui_sub '接管后，可以用脚本改后端、设密码、删除这个站点。'
+    printf '  '; ui_paint '1;96' "$domain"; printf '  →  '; ui_paint '1' "$ADOPT_UPSTREAM"; printf '\n'
+    if [ -n "$ADOPT_OLD" ]; then
+        printf '  会改这一行：\n    - %s\n    + reverse_proxy %s\n  其它内容不动。\n' "$ADOPT_OLD" "$ADOPT_UPSTREAM"
+    else printf '  Caddyfile 不用改。\n'; fi
+    [ "$confirm" = yes ] || ui_confirm '确认接管？[Y/n，回车=接管]：' || return 1
+    if ! {
+        if [ -s "$work/candidate.registry" ] && [ -n "$(tail -c 1 "$work/candidate.registry")" ]; then printf '\n'; fi
+        printf '%s -> %s\n' "$domain" "$ADOPT_UPSTREAM"
+    } >> "$work/candidate.registry"; then echo '错误：生成候选注册表失败。'; return 1; fi
+    printf '接管 %s\n' "$domain" > "$work/undo-action"
+    # 提交失败时目录里可能是恢复材料，由它自己决定删不删
+    trap - EXIT
+    caddy_commit_transaction "$work" || return 1
+    ui_ok "已接管：$domain"
+    undo_hint
+)
+
+# adopt_list：列出能接管的（编号，域名放在 ADOPT_CHOICES）和不能接管的原因
+adopt_list() {
+    local entry index
+    local -a refused=() backends=()
+    ADOPT_CHOICES=()
+    while IFS= read -r entry; do
+        if adopt_inspect "$CADDYFILE" "$entry"; then
+            ADOPT_CHOICES+=("$ADOPT_DOMAIN"); entry=${ADOPT_OLD:-reverse_proxy $ADOPT_UPSTREAM}; backends+=("$(proxy_trim "${entry#reverse_proxy}")")
+        else refused+=("${entry#* * * * * }"$'\t'"$ADOPT_REASON"); fi
+    done < <(adopt_sites)
+    if [ "${#ADOPT_CHOICES[@]}" = 0 ]; then ui_sub '没有可以接管的手写站点。'
+    else
+        ui_group "可以接管（${#ADOPT_CHOICES[@]} 个）"
+        for index in "${!ADOPT_CHOICES[@]}"; do
+            printf ' %3s  ' "$((index + 1))"; ui_paint '1;96' "https://${ADOPT_CHOICES[index]}"; printf '\n'
+            _ui_block '' '       ' '' "→ ${backends[index]}"
+        done
+    fi
+    [ "${#refused[@]}" -gt 0 ] || return 0
+    printf '\n'; ui_group "不能接管（${#refused[@]} 个）"
+    for entry in "${refused[@]}"; do
+        _ui_block '' '   - ' '' "${entry%%$'\t'*}"
+        _ui_block 90 '     ' '' "${entry#*$'\t'}"
+    done
+}
+
+# 查看反向代理里输入 m；输入结束时返回 1
+adopt_menu() {
+    local input
+    while true; do
+        ui_page '接管手写站点'
+        adopt_list
+        printf '\n'
+        if [ "${#ADOPT_CHOICES[@]}" = 0 ]; then ui_pause; return; fi
+        ui_read input '输入编号接管，回车返回：' || return 1
+        input=$(proxy_trim "$input")
+        if [ -z "$input" ] || [ "$input" = 0 ]; then return 0; fi
+        printf '\n'
+        if [[ "$input" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$input))" -ge 1 ] && [ "$((10#$input))" -le "${#ADOPT_CHOICES[@]}" ]; then
+            adopt_site "${ADOPT_CHOICES[10#$input - 1]}"
+        else ui_warn "请输入 1-${#ADOPT_CHOICES[@]} 之间的编号。"; fi
+        ui_pause || return 1
+    done
+}
+
+# site_has_manual <域名> [登记的后端]：站点块里除了脚本生成的内容，还有没有别的
+site_has_manual() {
+    local domain=${1,,} upstream=${2:-} text expected='' auth=no site=no
+    domain=${domain%.}
+    text=$(caddy_site_text "$CADDYFILE" "$domain") || return 1
+    [ -z "$upstream" ] || expected=$(build_proxy_block "$domain" "$upstream" | sed '1d;$d;s/^ *//')
+    proxy_auth_read "$domain"; [ "$PROXY_AUTH_STATE" != set ] || auth=yes
+    site_read "$domain"; case "$SITE_KIND" in static|redirect) site=yes ;; esac
+    text=$(LC_ALL=C awk -v domain="$domain" -v auth="$auth" -v site="$site" '
+        {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
+        NR == 1 {if (text !~ /\{$/) print text; next}
+        text == "" {next}
+        text == "# easy-caddy-certificate-policy-begin " domain {inside="certificate-policy"; next}
+        auth == "yes" && text == "# easy-caddy-auth-begin " domain {inside="auth"; next}
+        site == "yes" && index(text, "# easy-caddy-site-begin " domain " ") == 1 {inside="site"; next}
+        inside != "" && text == "# easy-caddy-" inside "-end " domain {inside=""; next}
+        inside == "certificate-policy" && text !~ /^(tls .*|renewal_window_ratio .*|\}|# Waiting for the first certificate .*)$/ {print text; next}
+        inside != "" {next}
+        {print text}' <<< "$text" | sed '$d')
+    [ "$text" != "$expected" ]
+}
+
+#--------------------------------------------
 # 单个站点：摘要（ecaddy info 与站点页共用）和管理页，用于反代、静态网站和跳转
 #--------------------------------------------
 # site_known <域名>：是不是脚本管理的站点；类型放在 SITE_KIND（反代为 proxy）
@@ -2120,23 +2317,27 @@ proxy_site_certificate_menu() {
 
 # 菜单 2：交互终端里可以输入编号进入站点页；其它情况只显示列表
 proxy_browse_menu() {
-    local input index
+    local input index manual prompt
     local -a domains
     while true; do
         ui_page '查看反向代理'
         show_reverse_proxies
         mapfile -t domains < <(proxy_registry_domains; site_domains)
-        if ! ui_interactive || [ "${#domains[@]}" -eq 0 ]; then ui_pause; return $?; fi
+        manual=$(adopt_sites) prompt='输入编号管理，回车返回：'
+        [ -z "$manual" ] || prompt='输入编号管理，输入 m 接管手写站点，回车返回：'
+        if ! ui_interactive || [ "${#domains[@]}$manual" = 0 ]; then ui_pause; return $?; fi
         printf '\n'
         while true; do
-            ui_read input '输入编号管理，回车返回：' || return 0
+            ui_read input "$prompt" || return 0
             input=$(proxy_trim "$input")
             if [ -z "$input" ] || [ "$input" = 0 ]; then return 0; fi
+            if [ -n "$manual" ] && [ "${input,,}" = m ]; then adopt_menu || return 0; continue 2; fi
             if [[ "$input" =~ ^[0-9]{1,6}$ ]]; then
                 index=$((10#$input))
                 [ "$index" -lt 1 ] || [ "$index" -gt "${#domains[@]}" ] || break
             fi
-            ui_warn "请输入 1-${#domains[@]} 之间的编号。"
+            if [ "${#domains[@]}" = 0 ]; then ui_warn '请输入 m，或直接回车返回。'
+            else ui_warn "请输入 1-${#domains[@]} 之间的编号。"; fi
         done
         proxy_site_menu "${domains[index-1]}"
     done
@@ -2195,6 +2396,8 @@ function delete_reverse_proxy() {
         missing=yes
         ui_warn 'Caddyfile 里已经没有这个站点，只清掉登记。'
         [ "$cert_mode" = delete ] || cert_mode=leave
+    elif { [ "$kind" = proxy ] && site_has_manual "$target" "$upstream"; } || { [ "$kind" = site ] && site_has_manual "$target"; }; then
+        ui_warn '这个站点里还有手写的内容，会一起删掉。'
     fi
     if [ -z "$cert_mode" ]; then
         # 有续签记录的转为“仅证书”站点；没有的只删反代，不建占位站点
@@ -5844,6 +6047,13 @@ EOF
 例：ecaddy redirect old.example.com https://new.example.com
 EOF
         ;;
+    adopt)
+        cat <<'EOF'
+用法：ecaddy adopt [你的域名]
+把 Caddyfile 里手写的反代交给脚本管理，之后可以改后端、设密码、删除。
+不写域名时，只列出哪些能接管，不会改动。
+EOF
+        ;;
     rm)
         cat <<'EOF'
 用法：ecaddy rm <你的域名> [--keep-cert | --delete-cert] [-y]
@@ -6021,6 +6231,7 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   rm <你的域名>                  删除反代（可选保留或删除证书）
   ls                             列出所有反代及后端状态
   info <你的域名>                查看一个反代的后端、证书和复制状态
+  adopt [你的域名]               把 Caddyfile 里手写的反代交给脚本管理；不写域名时只列出
   auth <你的域名>                给网站加访问密码，或用 --off 取消
   undo                           撤销最近一次添加、修改、删除或密码改动
 
@@ -6118,7 +6329,7 @@ ecaddy_domain_arg() {
     if ! out=$(proxy_normalize_domain "$2"); then
         out=${out#错误：}
         # 交互向导里的“下一步”在命令行中是第二个参数
-        case "$1" in static) what=目录 ;; redirect) what=网址 ;; esac
+        case "$1" in static) what=目录 ;; redirect) what=网址 ;; adopt) out=${out/，后端端口在下一步填/} ;; esac
         out=${out//后端端口在下一步填/${what}写在第二个参数，顺序是：ecaddy $1 <你的域名> <$what>}
         certificate_error "$out"; return 1
     fi
@@ -6173,6 +6384,12 @@ ecaddy_cli() {
                 ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
                 apply_reverse_proxy "$domain" "$backend" replace
             fi ;;
+        adopt)
+            [ "${#args[@]}" -le 1 ] || { ecaddy_usage_error adopt '最多一个参数：[你的域名]。'; return 2; }
+            ecaddy_need_caddy || return 1
+            if [ "${#args[@]}" = 0 ]; then adopt_list; return 0; fi
+            domain=$(ecaddy_domain_arg adopt "${args[0]}") || return $?
+            adopt_site "$domain" "$yes" ;;
         static|redirect)
             arg=目录; [ "$command" = static ] || arg=网址
             [ "${#args[@]}" = 2 ] || { ecaddy_usage_error "$command" "需要两个参数：<你的域名> <$arg>。"; return 2; }
@@ -6339,7 +6556,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info auth undo doctor backup restore cert status restart reload check logs caddyfile install update version help static redirect
+            ecaddy_suggest '' "$command" add edit rm ls info auth undo doctor backup restore cert status restart reload check logs caddyfile install update version help static redirect adopt
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
