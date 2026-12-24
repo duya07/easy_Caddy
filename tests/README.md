@@ -168,3 +168,40 @@ Linux/root 隔离目录中运行，使用真实 Bash、文件权限、备份和�
 另外修了 `certificates_editor.py` 的 `imported_storage` 用例的竞态：`Popen` 返回时子进程可能还没 exec，`/proc/<pid>/environ` 仍是父进程环境，现在最多重试 2 秒。
 
 `operations.py` 的 `install_ownership`、`partial_install`、`uninstall_cancel`、`cascade_refused` 依赖测试主机上 gnupg 包与命令一致；若主机上 gnupg “包已安装但命令不可用”，这 4 项在改动前后都会失败，属于环境问题。
+
+## 交互改进验收（ux_batch1.py）
+
+```bash
+python3 tests/ux_batch1.py \
+  --caddy-bin /usr/bin/caddy \
+  --evidence-dir /tmp/PRIVATE/ux-batch1
+```
+
+需要 Linux、root、Bash、Python 3、OpenSSL、jq 和 Caddy。`--script` 默认是仓库里的 `easyCaddy.sh`；`--only 用例,用例` 只跑一部分。证据目录必须在 `/tmp` 下且事先不存在。
+
+Bash、Caddy 校验、OpenSSL、tar、文件权限和终端（Python pty）是真实的；`systemctl`、`journalctl`、`apt-get`、`gpg`、`curl` 是用例目录里的桩。桩会拦下写系统目录的 `sudo` 调用，出现一次就算失败。退出码 0 表示全部通过。
+
+| 用例前缀 | 内容 |
+| --- | --- |
+| `a1` | 子进程状态丢失时不误报同步失败；真失败仍报错；循环压测 |
+| `a2` | 后台脚本副本自动更新，以及各种不该动它的情况 |
+| `a3` / `b3` | 开启复制不再追问；添加和修改先确认；不会顺带取消复制 |
+| `a4` / `b5` | 安装每一步失败都停下；卸载先备份、失败可恢复、清理干净 |
+| `a6` | 真实终端宽度、按显示宽度折行、窄屏主菜单 |
+| `a7` / `a8` / `b6` | 选择列表不探测后端、并发探测、按完整域名看日志、命令帮助与纠错 |
+| `b1` | 证书失败原因的分类、取最近一轮、各页面的显示 |
+| `b2` / `b4` | 站点页、`ecaddy info`、删除二选一 |
+| `upgrade` | 直接使用 1.1.0 写出的登记、续签记录和复制登记 |
+
+卸载用例的 `apt-get` 是桩，不代表真实软件包的 purge 已验证。
+
+### 旧测试的调整
+
+| 位置 | 改动 | 原因 |
+| --- | --- | --- |
+| `certificates_editor.py` 的 `proxy()`：`no` | 输入 `n` 改为 `y` | 添加流程不再问复制，这一步现在是“确认添加？” |
+| 同上：`saved-yes`、`new-yes`（含故障用例） | 改走“添加 + 开启复制” | 复制从添加流程里拆出来了；原断言保留 |
+| 同上：`eof-directory`、`invalid-directory` | 只跑“开启复制”这一步 | 目录现在只在这一步问；原断言保留 |
+| 同上：`existing-no` | 输入改为回车；断言由“登记被取消”改为“登记保持不变” | 添加反代不再取消已有的复制登记 |
+| `regression.py` 三处删除 | 输入 `1`、`y` 改为 `1`、`1` | 删除改为二选一，`y` 现在算取消 |
+| `operations.py` 的 `tty_pages` | 等待“输入编号管理，回车返回：” | 查看反代的列表在终端里多了一行提示 |

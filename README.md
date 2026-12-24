@@ -88,6 +88,7 @@ ecaddy -h                                 # 查看全部命令
 ```
 
 - 常用的反代操作放在最前面；危险操作（卸载）放在最后并标红，执行前需要输入 `yes` 确认。
+- 排版跟随终端宽度，窄窗口（如手机 SSH）里说明文字自动折行。
 - 交互终端会翻页清屏，结果停留到按回车返回；非交互输入/输出不清屏、不暂停。非 TTY、设置了 `NO_COLOR` 或 `TERM=dumb` 时不输出颜色码。
 
 ## ⌨️ ecaddy 命令
@@ -101,6 +102,7 @@ ecaddy -h                                 # 查看全部命令
 | `ecaddy edit <你的域名> <新后端>` | 只换后端，证书与续签设置不变 |
 | `ecaddy rm <你的域名> [--keep-cert\|--delete-cert] [-y]` | 删除反代，可保留或一起删除证书 |
 | `ecaddy ls` | 列出反代、仅证书域名、Caddyfile 里手写的反代 |
+| `ecaddy info <你的域名>` | 一个反代的后端、证书和复制状态 |
 | `ecaddy cert ls` | 证书列表（有效期、续签方式、复制状态） |
 | `ecaddy cert add <域名> [--days N\|--no-renew]` | 只申请证书，不配反代 |
 | `ecaddy cert rm <域名> [-y]` | 删除证书（申请错了或不再需要） |
@@ -122,6 +124,7 @@ sudo ecaddy cert rm typo.exmaple.com
 
 - **退出码**：`0` 成功；`1` 操作失败；`2` 命令或参数写错。适合写进脚本。
 - `-y` / `--yes` 跳过确认；`-h` 可以放在任何位置。
+- 命令打错时会提示最接近的命令，只提示、不执行。
 - **安装规则**：以 root 运行脚本时，若 `/usr/local/bin/ecaddy` 不存在，或已有的是本项目更旧的版本，就复制过去；**同名的其它程序不会被覆盖**。后台证书任务的快照不会触发安装。
 - 旧参数继续可用：`--version`、`--check-update`、`--update`、`--sync-certificates [域名]`、`--certificate-maintenance`。
 
@@ -129,20 +132,22 @@ sudo ecaddy cert rm typo.exmaple.com
 
 ### 添加（菜单 1 / `ecaddy add`）
 
-向导分两步：先填**你的域名**，再填**后端**；提交前显示“将要生效”的完整映射，例如 `https://app.example.com → http://127.0.0.1:3000`，并检查本机端口是否有服务在监听、DNS 是否已解析到本机（只提示，不阻止）。
+向导分两步：先填**你的域名**，再填**后端**；提交前显示“将要生效”的完整映射，例如 `https://app.example.com → http://127.0.0.1:3000`，并检查本机端口是否有服务在监听、DNS 是否已解析到本机（只提示，不阻止）。按回车确认后才写入，输入 `n` 不做任何改动。
 
 - 域名已经有反代 → 询问是否改成新后端（命令行会提示改用 `ecaddy edit`）。
 - 域名之前**单独申请过证书**（菜单 5 → 3 或 `ecaddy cert add`）→ 直接把那个“仅证书”站点改成反代，**沿用已有证书和续签设置**。旧版本在这种情况下会报“已存在域名”而无法添加。
 - 域名是 Caddyfile 里手写的站点 → 拒绝改动，请用菜单 9 手动编辑。
-- 最后询问是否把证书另外复制一份给其它程序，默认不复制。
+- 要把证书给其它程序用，添加完再到菜单 `5 → 7` 开启复制。已经开启过复制的域名不受影响。
+- 证书没签发下来时，等待页会直接说明原因和下一步，例如“域名还没有解析”。
 
 ### 查看 / 修改 / 删除（菜单 2 / 3 / 4）
 
 - **查看**：脚本添加的反代按编号列出（含后端是否在线）；只申请了证书的域名单独一栏；Caddyfile 里手写或 `import` 进来的反代只读展示。
-- **修改**：选编号或输入域名，只换后端；证书、续签设置、复制登记不变。
-- **删除**：如果这个域名设置过续签（即证书由本脚本管理），会询问：
-  - **保留证书**：站点变回“仅证书”状态，Caddy 继续续签，以后再加反代可直接用；
-  - **删除证书**：同 `ecaddy cert rm`，见下文。
+- **站点页**：在查看列表里输入编号，可以在一页里换后端、看日志、设置续签和复制、删除站点。命令行用 `ecaddy info <你的域名>` 看同样的状态。
+- **修改**：选编号或输入域名，只换后端，确认后生效；证书、续签设置、复制登记不变。
+- **删除**：选一次就执行，不再二次确认；回车或其它输入都算取消。
+  - **只删反代**：证书文件留着。设置过自动续签的域名会变回“仅证书”站点并继续续签；没设置过的不再续签。
+  - **连证书一起删**：同 `ecaddy cert rm`，见下文。
 
 > **写入是事务式的**：先生成候选配置并 `caddy validate`，再保存并 `systemctl reload caddy`；失败时恢复原文件。删除只动目标站点，共享地址或边界不清的站点需手动处理。登记文件 `/root/caddy_reverse_proxies.txt`（每行 `域名 -> 后端`）格式与旧版兼容。
 
@@ -200,7 +205,8 @@ sudo ecaddy cert rm typo.exmaple.com
 
 例如复制目录设为 `/root/cert`，域名 `example.com` 的证书就在 `/root/cert/example.com/fullchain.pem` 与 `privkey.pem`（不要把域名再写进父目录）。
 
-- 添加反代时可顺便开启；也可以用菜单 `5 → 7` 或 `ecaddy cert copy` 为已有域名开启。只有反代提交成功后才保存目录和登记。
+- 用菜单 `5 → 7` 或 `ecaddy cert copy <域名>` 开启。选了域名就会开启，还没设置过复制目录时才问目录。
+- 只有菜单 `5 → 8`、`ecaddy cert uncopy` 或删除证书会取消复制；添加、修改反代和重新申请证书都不会。
 - 开启后安装 root 拥有的快照 `/usr/local/lib/easy-caddy/easyCaddy.sh` 与 `easy-caddy-cert-sync.service`/`.timer`（每分钟一次），证书签发或续签后自动更新副本；退出脚本、重启机器都不影响。
 - 取消复制不删除已复制的文件，也不改变续签设置；停止 timer 不等于停止 Caddy 自己的续签。
 
@@ -234,10 +240,14 @@ sudo ecaddy cert rm typo.exmaple.com
 ```bash
 sudo ecaddy cert sync                     # 等同 --sync-certificates
 sudo ecaddy cert sync example.com
-sudo ecaddy logs -n 100                   # 证书申请失败的原因通常在这里
+sudo ecaddy cert ls                       # 没签发的域名会写明原因
+sudo ecaddy cert log example.com          # 只看这个域名的记录
+sudo ecaddy logs -n 100                   # Caddy 原始日志
 sudo systemctl status easy-caddy-cert-sync.timer
 sudo journalctl -u easy-caddy-cert-sync.service -n 100 --no-pager
 ```
+
+失败原因取自 Caddy 最近 3000 行日志。显示“正在等待签发”而没有原因，表示日志里还没有这个域名的失败记录。
 
 状态文件在 `/etc/easy-caddy/certificates/`：`export-directory`、`export-domains`、`automation/<域名>`、`sync.log`（目录 `0700`、文件 `0600`，修改经 flock 串行化）。后台任务每分钟检查一次，但“副本已是最新”“还在等待签发”这类状态没变化时不会重复写进 `sync.log`。
 
@@ -270,7 +280,7 @@ sudo ecaddy update          # 检查后询问，确认才更新
 
 - 更新源固定为本仓库 `main` 分支的 `easyCaddy.sh`。先下载到临时文件，检查脚本标识、唯一版本号和 Bash 语法，候选不会被执行；同版本不覆盖，不降级。
 - 确认后先保存唯一备份再原子替换：更新 `ecaddy` 时备份放在 `/usr/local/lib/easy-caddy/backups/`（避免在 PATH 里多出一个可执行文件）；更新下载的 `easyCaddy.sh` 时备份在它旁边。之后以 root 运行新脚本，`ecaddy` 会自动更新。
-- 只替换脚本，不改反代、证书、依赖或 Caddy 本身。后台证书任务使用自己的快照，重新开启一次复制或保存一次续签设置即可刷新。
+- 只替换脚本，不改反代、证书、依赖或 Caddy 本身。后台证书任务用的脚本副本会一起更新；没更新成功时会提示，不影响使用。
 
 ## 📦 依赖账本与卸载（菜单 11 / 15）
 
@@ -281,7 +291,7 @@ sudo ecaddy update          # 检查后询问，确认才更新
 
 ## 📜 日志与轮转（菜单 8 / 12）
 
-菜单 8 查看 Caddy 与证书任务的 journal、同步日志和按域名日志，每次最多最近 200 行。命令行用 `ecaddy logs [-n 行数] [-f]`。
+菜单 8 查看 Caddy 与证书任务的 journal、同步日志和按域名日志，每次最多最近 200 行。按域名查看时只匹配完整域名，`example.com` 不会混入 `app.example.com`。命令行用 `ecaddy logs [-n 行数] [-f]`。
 
 菜单 12 为 `/etc/easy-caddy/certificates/sync.log` 设置 **daily / weekly / monthly** 轮转：保留 14 份、超过 10 MiB 提前轮转、旧文件压缩，由 `easy-caddy-logrotate.timer` 每小时检查；配置先经 `logrotate --debug` 校验。只轮转 sync.log，不改系统 journald。
 
@@ -289,7 +299,12 @@ sudo ecaddy update          # 检查后询问，确认才更新
 
 - **停止证书复制 / 维护任务**：`sudo systemctl disable --now easy-caddy-cert-sync.timer`。这不等于关闭 Caddy 自己的续签；要关闭某个域名的续签请用 `ecaddy cert renew <域名> --off`。彻底移除时再删除 `/etc/systemd/system/easy-caddy-cert-sync.{service,timer}` 与 `/usr/local/lib/easy-caddy/`，然后 `sudo systemctl daemon-reload`。
 - **移除 ecaddy 命令**：`sudo rm /usr/local/bin/ecaddy`（不影响 Caddy 与配置；下次以 root 运行 `easyCaddy.sh` 会重新安装）。
-- **卸载 Caddy**：菜单 14（会删除配置与登记，需输入 `yes`）；**删除单个反代**：菜单 4 或 `ecaddy rm`。
+- **删除单个反代**：菜单 4 或 `ecaddy rm`。
+- **卸载 Caddy**：菜单 14，需输入 `yes`。
+  - 会删除：`/etc/caddy`（含手写配置和历史备份）、Caddy 申请的全部证书、反代登记、续签和复制设置、脚本的两个后台任务。
+  - 会保留：`ecaddy` 命令、已经复制出去的证书。
+  - 卸载前先把配置备份到 `/root/easy-caddy-backup-<时间>.tar.gz`（不含证书）；备份不成功就不卸载。备份里可能有密码或私钥，不要发给别人。
+  - 查看备份内容：`sudo tar -tzf <备份文件>`。包里是相对于 `/` 的路径，`MANIFEST` 记录了每个文件的 sha256。
 
 ## 🧪 开发与测试
 

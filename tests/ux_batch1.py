@@ -757,7 +757,7 @@ ACME = 'urn:ietf:params:acme:error:'
 
 
 def challenge(kind, detail, domain='alpha.test', ago=180, via='http-01'):
-    return json.dumps({'level': 'error', 'ts': time.time() - ago, 'logger': 'tls.issuance.acme.acme_client', 'msg': 'challenge failed',
+    return json.dumps({'level': 'error', 'ts': time.time() - ago, 'logger': 'http.acme_client', 'msg': 'challenge failed',
                        'identifier': domain, 'challenge_type': via,
                        'problem': {'type': ACME + kind, 'title': '', 'detail': detail, 'instance': '', 'subproblems': None}})
 
@@ -1002,6 +1002,98 @@ def listing_without_terminal(c):
     check(code == 0 and '输入编号管理' not in text, text)
 
 
+# State written by 1.1.0, byte for byte apart from fixture paths.
+SITES_110 = '''plain.test {
+    reverse_proxy http://127.0.0.1:18080
+}
+on.test {
+    # easy-caddy-certificate-policy-begin on.test
+    tls {
+        renewal_window_ratio 0.22222222
+    }
+    # easy-caddy-certificate-policy-end on.test
+    reverse_proxy http://127.0.0.1:18081
+}
+fixed.test {
+    # easy-caddy-certificate-policy-begin fixed.test
+    tls "PAIR/fixed.test.crt" "PAIR/fixed.test.key"
+    # easy-caddy-certificate-policy-end fixed.test
+    reverse_proxy https://upstream.test {
+        header_up Host {upstream_hostport}
+    }
+}
+
+only.test {
+    # easy-caddy-certificate-policy-begin only.test
+    tls {
+        renewal_window_ratio 0.33333333
+    }
+    # easy-caddy-certificate-policy-end only.test
+    respond "This host is managed for certificate issuance." 404
+}
+
+waiting.test {
+    # easy-caddy-certificate-policy-begin waiting.test
+    # Waiting for the first certificate before loading a fixed copy.
+    # easy-caddy-certificate-policy-end waiting.test
+    respond "This host is managed for certificate issuance." 404
+}
+'''
+
+
+def state_110(c):
+    certs = {x: c.certificate(x) for x in ['on.test', 'fixed.test', 'only.test']}
+    pair = c.root / 'config/easy-caddy-fixed/fixed.test/.pair.8l61PY'
+    pair.mkdir(parents=True, mode=0o700)
+    for suffix in ['.crt', '.key']:
+        (pair / ('fixed.test' + suffix)).write_bytes(certs['fixed.test'].with_suffix(suffix).read_bytes())
+        (pair / ('fixed.test' + suffix)).chmod(0o600)
+    c.config.write_text(c.config.read_text() + SITES_110.replace('PAIR', str(pair)))
+    c.registry.write_text('plain.test -> http://127.0.0.1:18080\non.test -> http://127.0.0.1:18081\nfixed.test -> https://upstream.test\n')
+    for domain, text in {'on.test': 'on 20 active', 'fixed.test': 'off 0 fixed', 'only.test': 'on 30 active', 'waiting.test': 'off 0 waiting'}.items():
+        rule(c, text, domain)
+    copying(c, 'on.test', 'plain.test')
+    for path in [*c.state.glob('export-*'), *(c.state / 'automation').iterdir()]:
+        path.chmod(0o600)
+    c.tool('curl', 'exit 0')
+    return certs
+
+
+def upgrade_from_110(c):
+    certs = state_110(c)
+    kept = [c.config, c.registry, c.state / 'export-directory', c.state / 'export-domains', *sorted((c.state / 'automation').iterdir())]
+    before = [x.read_bytes() for x in kept]
+    # Reading and synchronising must accept the old files and leave them alone.
+    p = c.cli('ls')
+    check(p.returncode == 0 and all('https://' + x in p.stdout for x in ['plain.test', 'on.test', 'fixed.test']), p)
+    p = c.cli('cert', 'ls')
+    check(p.returncode == 0 and all(x in p.stdout for x in ['plain.test', 'on.test', 'fixed.test', 'only.test', 'waiting.test']), p)
+    p = c.cli('info', 'on.test')
+    check(p.returncode == 0 and '  复制  ' + str(c.root / 'export/on.test') + '\n' in p.stdout, p)
+    check('  复制  未开启\n' in c.cli('info', 'fixed.test').stdout, 'not copied')
+    p = c.cli('cert', 'sync')
+    check(p.returncode == 0 and (c.root / 'export/on.test/fullchain.pem').read_bytes() == certs['on.test'].read_bytes(), p)
+    check(c.cli('--certificate-maintenance').returncode == 0, 'maintenance')
+    check([x.read_bytes() for x in kept] == before, 'old state rewritten')
+    # Every kind of site can still be changed by the new version.
+    p = c.cli('edit', 'on.test', '18090')
+    check(p.returncode == 0 and 'renewal_window_ratio 0.22222222' in c.config.read_text() and domains(c) == ['on.test', 'plain.test'], p)
+    p = c.cli('add', 'only.test', '18091')
+    check(p.returncode == 0 and 'only.test -> http://127.0.0.1:18091\n' in c.registry.read_text(), p)
+    check((c.state / 'automation/only.test').read_text() == 'on 30 active\n', 'renewal setting lost')
+    p = c.cli('cert', 'renew', 'fixed.test', '--days', '30')
+    check(p.returncode == 0 and 'easy-caddy-fixed' not in c.config.read_text() and (c.state / 'automation/fixed.test').read_text().startswith('on 30 '), p)
+    c.certificate('waiting.test')
+    p = c.cli('--certificate-maintenance')
+    check(p.returncode == 0 and (c.state / 'automation/waiting.test').read_text() == 'off 0 fixed\n' and
+          'easy-caddy-fixed/waiting.test' in c.config.read_text(), p)
+    check(c.cli('cert', 'uncopy', 'plain.test').returncode == 0 and domains(c) == ['on.test'], 'uncopy')
+    p = c.cli('rm', 'on.test', stdin='1\n')
+    check(p.returncode == 0 and '证书继续自动续签' in p.stdout and 'on.test {' in c.config.read_text() and certs['on.test'].exists(), p)
+    p = c.cli('cert', 'rm', 'on.test', '-y')
+    check(p.returncode == 0 and 'on.test {' not in c.config.read_text().split('\n') and not certs['on.test'].exists() and domains(c) == [], p)
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -1041,7 +1133,8 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('b4-delete-options-unchanged', delete_options),
          ('b2-info-command', site_info),
          ('b2-site-page-actions', site_page),
-         ('b2-listing-unchanged-outside-terminal-menu', listing_without_terminal)]
+         ('b2-listing-unchanged-outside-terminal-menu', listing_without_terminal),
+         ('upgrade-uses-state-from-1.1.0', upgrade_from_110)]
 
 
 def main():
