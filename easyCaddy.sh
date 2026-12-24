@@ -936,12 +936,13 @@ function caddy_site_text() {
 CERT_PLACEHOLDER_RESPOND='    respond "This host is managed for certificate issuance." 404'
 
 # certificate_site_policy <站点文件> <域名>：输出脚本管理的 TLS 标记段（含标记行）
-# 返回 0 有，1 没有，2 标记不完整
+# 返回 0 有，1 没有，2 标记不完整。标记行去掉首尾空白后比较：caddy fmt 会把缩进换成制表符
 function certificate_site_policy() {
     LC_ALL=C awk -v domain="${2,,}" '
-        $0 == "    # easy-caddy-certificate-policy-begin " domain {if (inside || seen) bad=1; inside=1; seen=1}
+        {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
+        text == "# easy-caddy-certificate-policy-begin " domain {if (inside || seen) bad=1; inside=1; seen=1}
         inside {print}
-        $0 == "    # easy-caddy-certificate-policy-end " domain {if (!inside) bad=1; inside=0}
+        text == "# easy-caddy-certificate-policy-end " domain {if (!inside) bad=1; inside=0}
         END {if (bad || inside) exit 2; if (!seen) exit 1}
     ' "$1"
 }
@@ -949,11 +950,13 @@ function certificate_site_policy() {
 # certificate_site_is_placeholder <站点文件> <域名>：是否为“单独申请证书”生成的占位站点
 function certificate_site_is_placeholder() {
     LC_ALL=C awk -v domain="${2,,}" -v respond="$CERT_PLACEHOLDER_RESPOND" '
+        BEGIN {sub(/^ +/, "", respond)}
         NR == 1 {next}
-        $0 == "    # easy-caddy-certificate-policy-begin " domain {inside=1; seen=1; next}
-        $0 == "    # easy-caddy-certificate-policy-end " domain {inside=0; next}
+        {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
+        text == "# easy-caddy-certificate-policy-begin " domain {inside=1; seen=1; next}
+        text == "# easy-caddy-certificate-policy-end " domain {inside=0; next}
         inside {next}
-        $0 == respond {marked=1; next}
+        text == respond {marked=1; next}
         /^[ \t\r]*\}?[ \t\r]*$/ {next}
         {other=1}
         END {exit (seen && marked && !other) ? 0 : 1}
@@ -965,7 +968,7 @@ function certificate_placeholder_domains() {
     local domain tmp
     [ -f "$CADDYFILE" ] && [ -r "$CADDYFILE" ] || return 0
     tmp=$(mktemp) || return 1
-    LC_ALL=C awk '$0 ~ /^    # easy-caddy-certificate-policy-begin [^ ]+$/ {print $NF}' "$CADDYFILE" | LC_ALL=C sort -u |
+    LC_ALL=C awk '{gsub(/^[ \t\r]+|[ \t\r]+$/, "")} /^# easy-caddy-certificate-policy-begin [^ ]+$/ {print $NF}' "$CADDYFILE" | LC_ALL=C sort -u |
         while IFS= read -r domain; do
             if caddy_site_text "$CADDYFILE" "$domain" > "$tmp" && certificate_site_is_placeholder "$tmp" "$domain"; then
                 printf '%s\n' "$domain"
@@ -4158,8 +4161,9 @@ certificate_policy_candidate() {
             certificate_error '这个站点的地址写法较复杂或仅启用了 HTTP，请用手动编辑调整 TLS；原配置保持不变。'; return 1
         fi
         LC_ALL=C awk -v domain="$domain" '
-            $0 == "    # easy-caddy-certificate-policy-begin " domain {if (inside || seen++) exit 9; inside=1; next}
-            $0 == "    # easy-caddy-certificate-policy-end " domain {if (!inside) exit 9; inside=0; next}
+            {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
+            text == "# easy-caddy-certificate-policy-begin " domain {if (inside || seen++) exit 9; inside=1; next}
+            text == "# easy-caddy-certificate-policy-end " domain {if (!inside) exit 9; inside=0; next}
             !inside {print}
             END {if (inside) exit 9}
         ' "$output.site" > "$output.clean" || { certificate_error '脚本管理的 TLS 标记不完整，未覆盖。'; return 1; }

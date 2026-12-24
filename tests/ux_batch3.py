@@ -3,10 +3,11 @@
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from ux_batch1 import Suite, check, columns, copying  # noqa: E402
+from ux_batch1 import Suite, add_site, check, columns, copying  # noqa: E402
 from ux_batch2 import sockets  # noqa: E402
 
 
@@ -160,6 +161,115 @@ def port_places(c):
     check('按 http 处理\n' + HINT + '     3000  node\n  › ' + ASK in text, text)
 
 
+# N: "caddy fmt" and Windows line ends must not hide the generated certificate section.
+def fmt(c):
+    subprocess.run([str(c.suite.caddy), 'fmt', '--overwrite', str(c.config)], check=True, capture_output=True, timeout=20)
+    check(b'\n\t# easy-caddy-certificate-policy-begin ' in c.config.read_bytes(), 'caddy fmt uses tabs')
+
+
+def crlf(c):
+    c.config.write_bytes(c.config.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+
+
+def adapts(c):
+    p = subprocess.run([str(c.suite.caddy), 'adapt', '--adapter', 'caddyfile', '--config', str(c.config)], capture_output=True, text=True, timeout=20)
+    check(p.returncode == 0, p, c.config.read_text())
+
+
+def sections(c, domain='alpha.test'):
+    """The certificate sections in the file: exactly one complete pair is right."""
+    lines = [x.strip() for x in c.config.read_text().split('\n')]
+    marks = [x.split()[1] for x in lines if x.startswith('# easy-caddy-certificate-policy-') and x.endswith(' ' + domain)]
+    check(marks == ['easy-caddy-certificate-policy-begin', 'easy-caddy-certificate-policy-end'], marks, c.config.read_text())
+    first = lines.index('# easy-caddy-certificate-policy-begin ' + domain)
+    return '\n'.join(lines[first + 1:lines.index('# easy-caddy-certificate-policy-end ' + domain)])
+
+
+def reformatted_renewal(c, change):
+    c.certificate('alpha.test')
+    add_site(c)
+    check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'fixture')
+    ratio = sections(c)
+    for options, wanted in [(['--days', '20'], 'renewal_window_ratio'), (['--off'], 'easy-caddy-fixed'), (['--days', '20'], 'renewal_window_ratio')]:
+        change(c)
+        p = c.cli('cert', 'renew', 'alpha.test', *options)
+        check(p.returncode == 0 and '手工 TLS' not in p.stdout + p.stderr, options, p)
+        check(wanted in sections(c) and sections(c) != ratio and 'reverse_proxy http://127.0.0.1:18080' in c.config.read_text(), options, c.config.read_text())
+        adapts(c)
+    # The background job settles after rewriting the section once.
+    change(c)
+    for _ in range(2):
+        check(c.cli('--certificate-maintenance').returncode == 0, 'maintenance')
+    settled = c.config.read_bytes()
+    check(c.cli('--certificate-maintenance').returncode == 0 and c.config.read_bytes() == settled, 'must not rewrite every minute')
+    sections(c)
+
+
+def reformatted_delete(c, change):
+    c.certificate('alpha.test')
+    add_site(c)
+    check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'fixture')
+    change(c)
+    p = c.cli('rm', 'alpha.test', '--keep-cert', '-y')
+    text = c.config.read_text()
+    check(p.returncode == 0 and not c.registry.read_text() and 'reverse_proxy' not in text and 'managed for certificate issuance' in text, p, text)
+    check('renewal_window_ratio' in sections(c), text)
+    adapts(c)
+
+
+def reformatted_placeholder(c, change):
+    c.certificate('alpha.test')
+    check(c.cli('cert', 'add', 'alpha.test').returncode == 0, 'fixture')
+    change(c)
+    p = c.call('certificate_placeholder_domains')
+    check(p.stdout == 'alpha.test\n', p)
+    p = c.cli('add', 'alpha.test', '18080')
+    text = c.config.read_text()
+    check(p.returncode == 0 and '已沿用之前为 alpha.test 单独申请的证书和续签设置' in p.stdout, p)
+    check('managed for certificate issuance' not in text and 'reverse_proxy http://127.0.0.1:18080' in text and 'renewal_window_ratio' in sections(c), text)
+    adapts(c)
+    # Removing only the certificate works for a reformatted placeholder as well.
+    check(c.cli('cert', 'add', 'beta.test').returncode == 0, 'fixture')
+    change(c)
+    p = c.cli('cert', 'rm', 'beta.test', '-y')
+    check(p.returncode == 0 and 'beta.test' not in c.config.read_text(), p)
+
+
+def reformatted(callback):
+    def run(c):
+        empty = c.config.read_bytes()
+        for change in [fmt, crlf]:
+            c.config.write_bytes(empty)
+            c.registry.write_text('')
+            for path in (c.state / 'automation').glob('*'):
+                path.unlink()
+            callback(c, change)
+    return run
+
+
+def incomplete_sections(c):
+    """Looser spacing must not mean looser rules."""
+    c.certificate('alpha.test')
+    add_site(c)
+    check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'fixture')
+    fmt(c)
+    good = c.config.read_text()
+    begin, end = ('\t# easy-caddy-certificate-policy-' + x + ' alpha.test\n' for x in ['begin', 'end'])
+    manual = '手工 TLS 或 import'
+    for old, new, reason in [(begin, begin + begin, '标记不完整'), (end, end + begin + end, '标记不完整'), (end, '', '标记不完整'), (begin, '', '标记不完整'),
+                             (begin, begin.replace('test\n', 'test x\n'), '标记不完整'), (begin, begin.replace('test\n', 'test2\n'), '标记不完整'),
+                             (end, end + '\ttls internal\n', manual), (end, end + '\timport snippet\n', manual)]:
+        text = good.replace(old, new)
+        check(text != good, 'fixture', old)
+        for data in [text, text.replace('\n', '\r\n')]:
+            c.config.write_bytes(data.encode())
+            p = c.cli('cert', 'renew', 'alpha.test', '--days', '20')
+            check(p.returncode != 0 and reason in p.stdout + p.stderr and c.config.read_bytes() == data.encode(), new, p)
+            if reason != manual:
+                p = c.cli('rm', 'alpha.test', '--keep-cert', '-y')
+                check(p.returncode != 0 and c.config.read_bytes() == data.encode(), new, p)
+
+
 CASES = [('m-narrow-layout', narrow_home),
          ('m-widths', home_widths),
          ('m-not-a-terminal', home_piped),
@@ -167,7 +277,11 @@ CASES = [('m-narrow-layout', narrow_home),
          ('j-lists-usable-ports', port_list),
          ('j-limits-and-names', port_limits),
          ('j-says-nothing', port_silent),
-         ('j-shown-before-the-question', port_places)]
+         ('j-shown-before-the-question', port_places),
+         ('n-renewal-after-reformatting', reformatted(reformatted_renewal)),
+         ('n-delete-after-reformatting', reformatted(reformatted_delete)),
+         ('n-placeholder-after-reformatting', reformatted(reformatted_placeholder)),
+         ('n-incomplete-sections-refused', incomplete_sections)]
 
 
 def main():
