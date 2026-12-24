@@ -1026,6 +1026,40 @@ function proxy_backend_hint() {
     esac
 }
 
+# proxy_port_hint：列出反代 127.0.0.1 能连到的监听端口；只在终端里显示，读不到就什么都不显示
+proxy_port_hint() {
+    local LC_ALL=C.UTF-8 sockets port name width count=0
+    local -a rows
+    ui_interactive && command -v ss >/dev/null 2>&1 || return 0
+    sockets=$(timeout 5 ss -Hltnp 2>/dev/null) || return 0
+    mapfile -t rows < <(LC_ALL=C awk '
+        {
+            port=$4; sub(/^.*:/, "", port)
+            address=substr($4, 1, length($4) - length(port) - 1); sub(/%lo$/, "", address)
+            if (port !~ /^[0-9]+$/ || port == 53) next
+            if (address !~ /^127\.[0-9.]+$/ && address != "0.0.0.0" && address != "*" && address != "[::]") next
+            if ($0 ~ /"(caddy|sshd)",pid=/) next
+            name=""
+            if (match($0, /users:\(\(".*",pid=/)) {name=substr($0, RSTART + 9); sub(/",pid=.*/, "", name)}
+            if (!(port in names) || names[port] == "") names[port]=name
+        }
+        END {for (port in names) print port, names[port]}' <<< "$sockets" | LC_ALL=C sort -n)
+    [ "${#rows[@]}" -gt 0 ] || return 0
+    ui_sub '本机正在使用的端口：'
+    for port in "${rows[@]:0:12}"; do
+        # 程序名来自外部：去掉控制字符，最多 20 列
+        name=${port#* }; port=${port%% *}
+        name=${name//[[:cntrl:]]/}
+        [ "$name" != docker-proxy ] || name='Docker 容器'
+        _ui_width "$name" width
+        while [ "$width" -gt 20 ]; do name=${name%?}; _ui_width "$name" width; done
+        printf '  %7s' "$port"; [ -z "$name" ] || printf '  %s' "$name"
+        printf '\n'
+    done
+    count=$((${#rows[@]} - 12))
+    [ "$count" -le 0 ] || ui_sub "还有 $count 个没有列出。"
+}
+
 # proxy_read_backend <any|local|remote>：循环读取直到合法，结果放 PROXY_BACKEND
 function proxy_read_backend() {
     local kind=${1:-any} input result
@@ -1093,6 +1127,7 @@ function proxy_wizard() {
     printf '\n'
     ui_group '第 2 步：后端地址（要被反代的服务）'
     proxy_backend_hint "$kind"
+    proxy_port_hint
     proxy_read_backend "$kind" || return 1
     proxy_show_plan "$domain" "$PROXY_BACKEND"
     printf '\n'
@@ -1162,6 +1197,7 @@ function proxy_edit_domain() {
     printf '\n'
     ui_group '新的后端地址'
     proxy_backend_hint any
+    proxy_port_hint
     proxy_read_backend any || return 1
     if proxy_site_missing "$domain"; then
         ui_warn "$PROXY_SITE_ADD_AGAIN"
@@ -2419,7 +2455,7 @@ ui_interactive() { [ -t 0 ] && [ -t 1 ]; }
 ui_page() {
     ui_measure
     if ui_interactive && [ "${TERM:-}" != dumb ]; then printf '\033[2J\033[H'; fi
-    ui_header "$1"
+    [ -z "$1" ] || ui_header "$1"
 }
 
 ui_pause() {
@@ -2536,49 +2572,83 @@ certificate_select_domain() {
     CERT_SELECTED_DOMAIN=$input
 }
 
+# 主菜单：组名占一行；其它行是 编号|名称|说明|名称颜色
+MAIN_MENU=(
+    '反向代理'
+    '1|添加反向代理|你的域名 → 本机端口或其它网址'
+    '2|查看反向代理|列表与后端状态'
+    '3|修改反向代理|只换后端，证书不变'
+    '4|删除反向代理|可选保留或删除证书'
+    '证书'
+    '5|证书管理|申请 / 删除 / 续签 / 复制'
+    'Caddy 服务'
+    '6|服务状态'
+    '7|重启 Caddy'
+    '8|日志查看'
+    '9|手动编辑 Caddyfile|先校验再生效'
+    '检查与恢复'
+    '16|体检|只检查，不改动'
+    '17|备份与恢复'
+    '18|撤销上次改动'
+    '安装与维护'
+    '10|安装 Caddy|官方 APT 源'
+    '11|依赖检测与安装'
+    '12|日志轮转设置'
+    '13|检查 / 更新脚本|不影响配置与证书'
+    '14|卸载 Caddy|删除配置|31'
+    '15|依赖卸载|默认只卸本脚本装的'
+)
+
+# show_menu_items <单列|两列>：两列时不显示说明和组名，左边 22 列
+show_menu_items() {
+    local entry number label desc sgr width left=0
+    for entry in "${MAIN_MENU[@]}"; do
+        if [[ "$entry" != *'|'* ]]; then
+            [ "$left" = 0 ] || printf '\n'
+            left=0
+            if [ "$1" = 单列 ]; then printf '\n'; ui_group "$entry"
+            elif [ "$entry" != "${MAIN_MENU[0]}" ]; then printf '\n'; fi
+            continue
+        fi
+        IFS='|' read -r number label desc sgr <<< "$entry"
+        if [ "$1" = 单列 ]; then ui_item "$number" "$label" "$desc" "$sgr"; continue; fi
+        # 左边占到第几列记在 left，等右边那项出现时再补空格
+        if [ "$left" = 0 ]; then printf ' '; else printf '%*s' "$((22 - left))" ''; fi
+        ui_paint 36 "$(printf '%2s' "$number")"; printf ' '; ui_paint "$sgr" "$label"
+        _ui_width " $number $label" width
+        [ "$number" -ge 10 ] || width=$((width + 1))
+        if [ "$left" = 0 ] && [ "$width" -lt 22 ]; then left=$width
+        else printf '\n'; left=0; fi
+    done
+    [ "$left" = 0 ] || printf '\n'
+    printf '\n'
+}
+
 show_menu() {
-    local caddy_status count state color cols width
+    local caddy_status count state color cols width narrow=no
     caddy_status=$(systemctl is-active caddy 2>/dev/null)
     count=$(proxy_registry_domains 2>/dev/null | wc -l)
-    ui_page 'Caddy 一键部署与管理'
+    ui_page ''
+    _ui_cols cols
+    if [ -t 1 ] && [ "$cols" -lt 60 ]; then narrow=yes; else ui_header 'Caddy 一键部署与管理'; fi
     if [ "$caddy_status" = active ]; then color=32 state='● 运行中'
     elif check_caddy_installed; then color=33 state='○ 未运行'
     else color=33 state='○ 未安装'; fi
     printf '  Caddy '; ui_paint "$color" "$state"; ui_paint 90 "   反代 ${count} 个"
     # 一行放不下时版本挪到下一行
-    _ui_cols cols; _ui_width "  Caddy $state   反代 ${count} 个   脚本版本：$SCRIPT_VERSION" width
+    _ui_width "  Caddy $state   反代 ${count} 个   脚本版本：$SCRIPT_VERSION" width
     if [ -t 1 ] && [ "$width" -gt "$cols" ]; then printf '\n  '; else printf '   '; fi
     ui_say 90 "脚本版本：$SCRIPT_VERSION"
-    if [ -n "${ECADDY_BIN:-}" ] && [ -x "$ECADDY_BIN" ]; then ui_sub '命令行用法：ecaddy -h'; fi
+    if [ "$narrow" = no ] && [ -n "${ECADDY_BIN:-}" ] && [ -x "$ECADDY_BIN" ]; then ui_sub '命令行用法：ecaddy -h'; fi
     certificate_main_summary 2>/dev/null || true
-    printf '\n'
-    ui_group '反向代理'
-    ui_item 1 '添加反向代理' '你的域名 → 本机端口或其它网址'
-    ui_item 2 '查看反向代理' '列表与后端状态'
-    ui_item 3 '修改反向代理' '只换后端，证书不变'
-    ui_item 4 '删除反向代理' '可选保留或删除证书'
-    printf '\n'
-    ui_group '证书'
-    ui_item 5 '证书管理' '申请 / 删除 / 续签 / 复制'
-    printf '\n'
-    ui_group 'Caddy 服务'
-    ui_item 6 '服务状态'
-    ui_item 7 '重启 Caddy'
-    ui_item 8 '日志查看'
-    ui_item 9 '手动编辑 Caddyfile' '先校验再生效'
-    printf '\n'
-    ui_group '安装与维护'
-    ui_item 10 '安装 Caddy' '官方 APT 源'
-    ui_item 11 '依赖检测与安装'
-    ui_item 12 '日志轮转设置'
-    ui_item 13 '检查 / 更新脚本' '不影响配置与证书'
-    ui_item 14 '卸载 Caddy' '删除配置' '31'
-    ui_item 15 '依赖卸载' '默认只卸本脚本装的'
-    ui_item 16 '体检' '只检查，不改动'
-    ui_item 17 '备份与恢复'
-    ui_item 18 '撤销上次改动'
-    printf '\n'
-    ui_item 0 '退出'
+    if [ "$narrow" = yes ]; then
+        ui_rule 90
+        show_menu_items 两列
+        printf '  '; ui_paint 36 0; printf ' 退出\n'
+    else
+        show_menu_items 单列
+        ui_item 0 '退出'
+    fi
     printf '\n'
 }
 
