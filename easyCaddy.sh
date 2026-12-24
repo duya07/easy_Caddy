@@ -487,7 +487,7 @@ caddy_hide_hashes() { sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g'; }
 
 # caddy_check_config <Caddyfile>：检查有没有写错，不写任何文件；出错时输出原因
 #   caddy validate 会以 root 建好日志文件（Caddy 自己反而打不开）、生成内部 CA，
-#   所以先转成 JSON，去掉会写盘的部分再校验。
+#   所以先转成 JSON，只去掉会写盘的部分（日志写到哪、存储、内部 CA）再校验。
 #   返回 0 没有错，1 有错，2 只确认了写法（缺 jq，或配置离不开内部 CA）
 caddy_check_config() {
     local json clean message pid
@@ -498,7 +498,12 @@ caddy_check_config() {
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] && json=$(caddy_adapt_service_environment "$pid" "$1" 2>/dev/null) || {
             printf '%s\n' "$message"; return 1; }
     fi
-    clean=$(jq -c 'del(.logging, .storage, .apps.pki, .apps.tls.automation, .apps.tls.encrypted_client_hello, .apps.tls.certificates.automate) |
+    clean=$(jq -c 'del(.storage, .apps.pki, .apps.tls.encrypted_client_hello, .apps.tls.certificates.automate) |
+        if .logging.sink then del(.logging.sink.writer) else . end |
+        if .logging.logs then .logging.logs |= map_values(del(.writer)) else . end |
+        if .apps.tls.automation.policies then .apps.tls.automation.policies |= map(del(.storage) |
+            if .issuers then .issuers |= map(select(.module != "internal")) else . end |
+            if .issuers == [] then del(.issuers) else . end) else . end |
         if .apps.http.servers then .apps.http.servers[].automatic_https = {disable: true} else . end' <<< "$json" 2>/dev/null) || return 2
     ! grep -Eq '"(acme_server|internal|pki_root|pki_intermediate)"' <<< "$clean" || return 2
     message=$(caddy validate --config - <<< "$clean" 2>&1) && return 0
@@ -513,8 +518,11 @@ function caddy_validate_live_context() (
     validation=$(sudo mktemp "$(dirname -- "$CADDYFILE")/.easy-caddy-validate.XXXXXX") || return 1
     trap 'sudo rm -f -- "$validation"' EXIT
     sudo cp -- "$candidate" "$validation" || return 1
-    local message
-    if message=$(sudo caddy validate --adapter caddyfile --config "$validation" 2>&1); then
+    local message code=2
+    # 非 root 读不了这份副本，仍由 sudo 完整校验
+    if [ "$EUID" = 0 ]; then message=$(caddy_check_config "$validation"); code=$?; fi
+    if [ "$code" = 2 ]; then message=$(sudo caddy validate --adapter caddyfile --config "$validation" 2>&1); code=$?; fi
+    if [ "$code" = 0 ]; then
         printf '  配置检查通过，Caddy 可以读取这份配置。\n'
     else
         printf '配置检查没有通过，原文件不会被替换。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2
@@ -2071,13 +2079,21 @@ restore_from() (
 
 # restore_choose：列出最近的备份，也可以输入路径
 restore_choose() {
-    local entry answer i
+    local entry answer i cols width
     local -a files=()
     while IFS= read -r -d '' entry; do files+=("${entry#* }"); done < <(
         find "$BACKUP_OUTPUT_DIR" -maxdepth 1 -type f -name 'easy-caddy-backup-*.tar.gz' -printf '%T@ %p\0' 2>/dev/null |
             LC_ALL=C sort -z -rn | head -z -n 10)
     if [ "${#files[@]}" = 0 ]; then ui_sub "$BACKUP_OUTPUT_DIR 下没有备份，可以输入备份文件的路径。"
-    else for i in "${!files[@]}"; do ui_item "$((i+1))" "${files[i]##*/}"; done; fi
+    else
+        _ui_cols cols
+        for i in "${!files[@]}"; do
+            entry=${files[i]##*/}; _ui_width "$entry" width
+            # 窄屏放不下完整文件名时只留时间
+            [ $((7 + width)) -le "$cols" ] || { entry=${entry#easy-caddy-backup-}; entry=${entry%.tar.gz}; }
+            ui_item "$((i+1))" "$entry"
+        done
+    fi
     ui_read answer '编号或备份文件路径（直接回车返回）：' || return 1
     answer=$(proxy_trim "$answer")
     [ -n "$answer" ] || return 0
@@ -2113,7 +2129,7 @@ backup_menu() {
 #   保留依赖账本、worker 目录里的脚本备份、ecaddy 命令和已复制出去的证书
 #--------------------------------------------
 function remove_caddy() {
-    local confirm unit backup timer failed=0 caddy_active=no
+    local confirm unit backup timer program failed=0 caddy_active=no
     local -a stopped=()
     backup=$(backup_default_path)
     ui_warn '将要执行：'
@@ -2146,6 +2162,9 @@ function remove_caddy() {
             return 1
         fi
     fi
+    # 不是用软件包装的 Caddy，apt 不会停也不会删；bash 还记着旧路径，先忘掉再找
+    hash -r
+    program=$(command -v caddy) && sudo systemctl disable --now caddy >/dev/null 2>&1
     for unit in easy-caddy-cert-sync easy-caddy-logrotate; do
         sudo systemctl disable --now "$unit.timer" >/dev/null 2>&1
     done
@@ -2156,7 +2175,12 @@ function remove_caddy() {
     sudo systemctl daemon-reload >/dev/null 2>&1
     sudo apt-get update || ui_warn '软件包索引没有刷新，不影响卸载结果。'
     [ "$failed" = 0 ] || ui_warn '有些文件没能删除，请按上面的提示检查。'
-    ui_ok "Caddy 已卸载。配置备份：$backup"
+    if [ -n "$program" ]; then
+        failed=1
+        ui_warn "配置已删除，但 Caddy 程序还在：$program"
+        ui_sub '它不是用软件包安装的，脚本不会删。确定不用了，请手动删除。'
+        ui_sub "配置备份：$backup"
+    else ui_ok "Caddy 已卸载。配置备份：$backup"; fi
     ui_sub '备份里可能有密码或私钥，不要发给别人。'
     ui_sub "重装后可以恢复：ecaddy restore $backup"
     return "$failed"
@@ -5479,7 +5503,7 @@ ecaddy_domain_arg() {
 }
 
 ecaddy_cli() {
-    local command=$1 yes=no cert_mode='' arg domain backend days='' renew=on lines=200 follow=no rc
+    local command=$1 yes=no cert_mode='' arg domain backend days='' renew=on lines=200 follow=no rc message
     local -a args=()
     shift
     # 通用选项可以出现在任何位置
@@ -5648,7 +5672,12 @@ ecaddy_cli() {
             else certificate_error '重新加载失败，可运行 ecaddy check 查看配置问题，或 ecaddy logs 查看日志。'; return 1; fi ;;
         check)
             ecaddy_need_caddy || return 1
-            caddy validate --adapter caddyfile --config "$CADDYFILE" ;;
+            message=$(caddy_check_config "$CADDYFILE"); rc=$?
+            case "$rc" in
+                0) ui_ok 'Caddyfile 没有写错。' ;;
+                2) ui_warn '写法没有错，但有些设置只有 Caddy 加载时才知道对不对。' ;;
+                *) printf 'Caddyfile 有错误。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2; return 1 ;;
+            esac ;;
         logs|log)
             set -- "${args[@]}"
             while [ "$#" -gt 0 ]; do
@@ -5806,7 +5835,7 @@ doctor_check_ports() {
                 state=${state#busy }; hint="停掉 $state，或让它换个端口"
                 [ "$state" != docker-proxy ] || hint='用 docker ps 找到占用端口的容器，停掉它或换个端口'
                 doctor_bad "$port 端口被 $state 占用，Caddy 收不到访问" "$hint" ;;
-            no:*) doctor_skip "$port 端口（只有某个地址被占用，或读不到程序名）" ;;
+            no:*|yes:other) doctor_skip "$port 端口（只有某个地址被占用，或读不到程序名）" ;;
             yes:*) doctor_skip "$port 端口（Caddy 在运行，但没有使用它）" ;;
             *) doctor_skip "$port 端口（不确定 Caddy 有没有在运行）" ;;
         esac
@@ -5921,7 +5950,8 @@ doctor() {
             *) doctor_skip 'Caddy 有没有在运行（查不到系统服务的状态）' ;;
         esac
         caddy_check_config "$CADDYFILE" >/dev/null; code=$?
-        if [ "$code" != 1 ]; then doctor_good 'Caddyfile 没有写错'
+        if [ "$code" = 0 ]; then doctor_good 'Caddyfile 没有写错'
+        elif [ "$code" = 2 ]; then doctor_skip 'Caddyfile 能不能正常加载（写法没有错，但有些设置只有 Caddy 加载时才知道）'
         elif grep -rqsF '{$' "$CADDY_CONFIG_DIR"; then doctor_skip 'Caddyfile（里面用到了环境变量，这里读不到它们的值）'
         else doctor_bad 'Caddyfile 有错误，改动不会生效' 'ecaddy check 查看哪里错了'; fi
         doctor_check_registry

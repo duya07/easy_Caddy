@@ -25,7 +25,7 @@ import time
 
 sys.dont_write_bytecode = True
 from ux_batch1 import (Fixture, Suite, add_site, backups, challenge, check, columns, install_worker,  # noqa: E402,F401
-                       installed_state, journal, menu, order, rule, state_110, versioned, without_caddy)
+                       installed_state, journal, menu, only_fixture_caddy, order, rule, state_110, versioned, without_caddy)
 
 
 # I1: the registry and the Caddyfile can disagree, for example after a manual purge and reinstall.
@@ -1311,12 +1311,12 @@ def backup_command(c):
 def uninstall_then_restore(c):
     output, saved = rich_state(c)
     output.unlink()
+    only_fixture_caddy(c)
     p = c.call('remove_caddy', 'yes\n')
     check(p.returncode == 0 and len(backups(c)) == 1, p)
     backup = backups(c)[0]
     check('\n  重装后可以恢复：ecaddy restore ' + str(backup) + '\n' in p.stdout, p)
     check(not (c.root / 'config').exists() and not c.registry.exists() and not (c.root / 'worker/easyCaddy.sh').exists(), 'uninstalled')
-    without_caddy(c)
     p = restore(c, backup)
     check(p.returncode == 1 and '请先安装 Caddy：ecaddy install' in p.stdout and not (c.root / 'config').exists(), p)
     (c.root / 'bin/caddy').symlink_to(c.suite.caddy)
@@ -1328,6 +1328,67 @@ def uninstall_then_restore(c):
             check(now.get(name) == value, name, now.get(name), value)
     check((c.root / 'worker/easyCaddy.sh').read_bytes() == c.suite.script.read_bytes() and
           'systemctl enable --now easy-caddy-cert-sync.timer' in order(c), 'background job')
+
+
+def uninstall_not_packaged(c):
+    """apt has nothing to remove when Caddy was installed by hand; do not claim that it is gone."""
+    installed_state(c)
+    c.env['FAULT'] = 'not-packaged'
+    (c.root / 'active-caddy').touch()
+    # The menu has usually run caddy already, so bash remembers where it was.
+    p = c.call('caddy version >/dev/null; remove_caddy', 'yes\n')
+    program = str(c.root / 'bin/caddy')
+    check(p.returncode == 1 and '✓ Caddy 已卸载' not in p.stdout, p)
+    check(f'  ! 配置已删除，但 Caddy 程序还在：{program}\n  它不是用软件包安装的，脚本不会删。确定不用了，请手动删除。\n' in p.stdout, p.stdout)
+    check('配置备份：' + str(backups(c)[0]) + '\n' in p.stdout and not (c.root / 'config').exists(), p.stdout)
+    check(not (c.root / 'active-caddy').exists(), 'the confirmation says that sites stop', order(c))
+
+
+def narrow_backup_list(c):
+    installed_state(c)
+    for name in ['easy-caddy-backup-20260102-030405.tar.gz', 'easy-caddy-backup-by-hand.tar.gz']:
+        (c.root / 'home' / name).write_text('x')
+    for width in [44, 80]:
+        rc, text = c.terminal_call('ui_measure; restore_choose', [('返回）：', '\n')], size=(24, width))
+        names = ['20260102-030405', 'easy-caddy-backup-by-hand.tar.gz'] if width == 44 else ['easy-caddy-backup-20260102-030405.tar.gz', 'easy-caddy-backup-by-hand.tar.gz']
+        check(rc == 0 and sorted(re.findall(r'\n? +\d  (\S+)\n', text)) == sorted(names), width, text)
+        check(all(columns(x) <= width for x in text.split('\n')), text)
+
+
+# "caddy validate" as root creates log files that Caddy itself then cannot open.
+def logged_site(c, name='made.log'):
+    return 'logged.test {\n    log {\n        output file ' + str(c.root / name) + '\n    }\n    respond "x"\n}\n'
+
+
+def check_command(c):
+    text = site(c, auth_block() + proxy(LOCAL)) + logged_site(c)
+    c.config.write_text(text)
+    before = exact(c)
+    p = c.cli('check')
+    check(p.returncode == 0 and p.stdout == '  ✓ Caddyfile 没有写错。\n' and not p.stderr, p)
+    check(exact(c) == before and not (c.root / 'made.log').exists(), 'a check must not write', diff(before, exact(c)))
+    c.config.write_text(text + 'ca.test {\n    acme_server\n}\n')
+    p = c.cli('check')
+    check(p.returncode == 0 and p.stdout == '  ! 写法没有错，但有些设置只有 Caddy 加载时才知道对不对。\n', p)
+    for wrong, reason in [('other.test {\n    no_such_directive\n}\n', 'no_such_directive'), ('other.test {\n    tls /none.crt /none.key\n}\n', '/none.crt'),
+                          ('other.test {\n    log {\n        output file ' + str(c.root / 'made.log') + '\n        level NOPE\n    }\n}\n', 'log level'),
+                          ('other.test {\n    tls {\n        key_type nope\n    }\n}\n', 'key type'),
+                          ('other.test {\n    import ' + HASH + '\n}\n', '***')]:
+        c.config.write_text(text + wrong)
+        p = c.cli('check')
+        check(p.returncode == 1 and reason in p.stdout + p.stderr and HASH not in p.stdout + p.stderr, p)
+        check('✓' not in p.stdout and not (c.root / 'made.log').exists(), p)
+
+
+def edit_leaves_no_root_logs(c):
+    text = site(c, proxy(LOCAL)) + logged_site(c)
+    candidate = c.root / 'home/new.caddy'
+    candidate.write_text(text)
+    p = c.call('apply_manual_caddyfile ' + shlex.quote(str(candidate)))
+    check(p.returncode == 0 and c.config.read_text() == text and not (c.root / 'made.log').exists(), p)
+    # Any other change to a file with logs, too.
+    p = c.cli('add', 'new.test', '18081')
+    check(p.returncode == 0 and not (c.root / 'made.log').exists(), p)
 
 
 def restore_leaves_no_root_logs(c):
@@ -1417,6 +1478,9 @@ def doctor_healthy(c):
     keep.close()
 
 
+ONLY_SYNTAX = '— 没有检查：Caddyfile 能不能正常加载（写法没有错，但有些设置只有 Caddy 加载时才知道）'
+
+
 def doctor_service_and_config(c):
     keep = healthy(c)
     unit = c.root / 'unit-caddy'
@@ -1437,9 +1501,15 @@ def doctor_service_and_config(c):
     c.config.write_text(good + '{$SITE_FROM_SERVICE} {\n    respond "x"\n}\n')
     doctor(c, 0, '— 没有检查：Caddyfile（里面用到了环境变量，这里读不到它们的值）', absent=['Caddyfile 有错误'])
     # Validating these as root would create a log file or an internal CA.
-    c.config.write_text(good + 'localhost {\n    tls internal\n    log {\n        output file ' + str(c.root / 'made.log') + '\n    }\n    respond "x"\n}\n'
-                        'ca.test {\n    acme_server\n}\n')
+    logged = good + 'localhost {\n    tls internal\n    log {\n        output file ' + str(c.root / 'made.log') + '\n    }\n    respond "x"\n}\n'
+    c.config.write_text(logged)
     doctor(c, 0, '✓ Caddyfile 没有写错')
+    c.config.write_text(logged + 'ca.test {\n    acme_server\n}\n')
+    doctor(c, 0, ONLY_SYNTAX, absent=['✓ Caddyfile'])
+    c.config.write_text(good)
+    c.tool('jq', 'exit 1')
+    doctor(c, 0, ONLY_SYNTAX, absent=['✓ Caddyfile'])
+    (c.root / 'bin/jq').unlink()
     c.config.write_text(good)
     without_caddy(c)
     out = doctor(c, 1, '! 没有安装 Caddy', '处理：ecaddy install')
@@ -1473,6 +1543,9 @@ def doctor_ports(c):
     unclear = '— 没有检查：{} 端口（只有某个地址被占用，或读不到程序名）'
     sockets(c, ('*:8443', 'caddy'), ('0.0.0.0:80', 'nginx'))
     doctor(c, 0, unused.format(80), unused.format(443), absent=['占用，', fine])
+    # Without root, ss does not name the programs: this may well be Caddy itself.
+    sockets(c, ('*:80', ''), ('*:443', ''))
+    doctor(c, 0, unclear.format(80), unclear.format(443), absent=['没有使用它', fine])
     unit.write_text('inactive')
     sockets(c, ('127.0.0.1:8080', 'nginx'), ('*:4430', 'x'))
     doctor(c, 1, fine)
@@ -1712,6 +1785,10 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('g-restore-prompts-and-services', restore_prompts),
          ('g-uninstall-then-restore', uninstall_then_restore),
          ('g-restore-creates-no-root-logs', restore_leaves_no_root_logs),
+         ('g-uninstall-program-stays', uninstall_not_packaged),
+         ('g-restore-narrow-list', narrow_backup_list),
+         ('j-check-writes-nothing', check_command),
+         ('j-edit-creates-no-root-logs', edit_leaves_no_root_logs),
          ('f-healthy-server', doctor_healthy),
          ('f-service-and-config', doctor_service_and_config),
          ('f-registry', doctor_registry),

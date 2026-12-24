@@ -276,7 +276,7 @@ sudo journalctl -u easy-caddy-cert-sync.service -n 100 --no-pager
 
 ## ✏️ 手动编辑 Caddyfile（菜单 9）
 
-`ecaddy caddyfile` 同效。先在 Caddyfile 同目录创建唯一 `.manual-backup.<时间>.<随机后缀>` 备份，在 `0700` 工作目录编辑候选；保存后先 `caddy validate`，再持配置锁核对原文件没被外部改动，通过后保持原 owner/mode 提交并 reload。
+`ecaddy caddyfile` 同效。先在 Caddyfile 同目录创建唯一 `.manual-backup.<时间>.<随机后缀>` 备份，在 `0700` 工作目录编辑候选；保存后先用 Caddy 检查（检查时不会建日志文件，免得 Caddy 之后打不开），再持配置锁核对原文件没被外部改动，通过后保持原 owner/mode 提交并 reload。
 
 - 编辑器取 `VISUAL` → `EDITOR` → 已安装的 nano/vi；允许 `vim -f` 这类简单参数，拒绝需要 shell 展开的值。未修改时不 validate/reload。
 - reload 失败会恢复原件并重新加载，恢复失败单独报告，草稿与日志位置会打印出来。

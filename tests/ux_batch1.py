@@ -311,7 +311,7 @@ def package_tools(c):
     c.tool('apt-get', 'printf "apt-get %s\\n" "$*" >> "$UX_ROOT/order.trace"\n'
            'n=$(grep -c "^apt-get update" "$UX_ROOT/order.trace")\ncase "$*" in\n'
            ' update) [ "${FAULT:-}" != "update$n" ] || exit 100;;\n'
-           ' *remove*) if [ "${FAULT:-}" = purge ]; then rm -f "$UX_ROOT/active-caddy"; exit 100; fi\n'
+           ' *remove*) [ "${FAULT:-}" != not-packaged ] || exit 0\n   if [ "${FAULT:-}" = purge ]; then rm -f "$UX_ROOT/active-caddy"; exit 100; fi\n'
            '   rm -rf "$UX_ROOT/bin/caddy" "$UX_ROOT/config" "$UX_ROOT/active-caddy" "$UX_ROOT/storage";;\n'
            ' *" caddy") [ "${FAULT:-}" != caddy ] || exit 100; [ "${FAULT:-}" = missing ] || ln -sf "$UX_CADDY" "$UX_ROOT/bin/caddy";;\n'
            ' *) [ "${FAULT:-}" != tools ] || exit 100;; esac\nexit 0')
@@ -363,6 +363,11 @@ def without_caddy(c):
             if tool.name != 'caddy' and not (tools / tool.name).is_symlink():
                 (tools / tool.name).symlink_to(tool)
     c.env['PATH'] = f'{c.root / "bin"}:{tools}'
+
+
+def only_fixture_caddy(c):
+    without_caddy(c)
+    (c.root / 'bin/caddy').symlink_to(c.suite.caddy)
 
 
 def install_failures(c):
@@ -440,6 +445,7 @@ def backups(c):
 
 def uninstall_complete(c):
     installed_state(c)
+    only_fixture_caddy(c)
     p = c.call('remove_caddy', 'yes\n')
     check(p.returncode == 0, p)
     for line in CONFIRM + ['· 删除 ' + str(c.root / 'config') + '（含手写配置和历史备份）']:

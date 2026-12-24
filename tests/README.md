@@ -252,6 +252,7 @@ python3 tests/ux_batch2.py \
 | `ux_batch1.py` 的夹具 | 多传 `EASY_CADDY_UNDO_DIR` | 撤销记录留在夹具里 |
 | `regression.py` | 替换列表多一项 `/etc/easy-caddy` | 见上文；断言没有改 |
 | `ux_batch1.py` 的 `a4-install-stops-at-every-failed-step` | 用 `without_caddy` 隔离本机真装的 Caddy | 只删夹具里的 caddy，脚本仍会找到 `/usr/bin/caddy`；断言没有改 |
+| `ux_batch1.py` 的 `b5-uninstall-backs-up-then-cleans` | 用 `only_fixture_caddy` 隔离本机真装的 Caddy | 卸载后会再找一次 caddy；断言没有改 |
 | `certificate_experience_native.py` | 关闭、重新开启续签后都立即访问 HTTPS，并核对返回的证书 | 原来只看设置和运行中的配置，没发现切换后网站会中断 |
 
 切换后的中断在“固定 → 自动”方向是偶发的，真实 Caddy 访问一次通过不能证明修复有效，要以加载次数的用例为准。
