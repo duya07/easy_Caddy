@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # EASY_CADDY_SCRIPT_ID=duya07/easy_Caddy
-SCRIPT_VERSION='1.1.0'
+SCRIPT_VERSION='1.2.0'
 SCRIPT_UPDATE_SOURCE_URL='https://raw.githubusercontent.com/duya07/easy_Caddy/refs/heads/main/easyCaddy.sh'
 
 # easy_Caddy —— Caddy 反向代理与证书的交互式管理脚本（单文件）
