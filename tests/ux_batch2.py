@@ -2,6 +2,7 @@
 """Isolated Linux acceptance for access passwords, undo, restore and the health check."""
 import argparse
 import base64
+import contextlib
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,6 +15,7 @@ import select
 import shlex
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -23,7 +25,7 @@ import time
 
 sys.dont_write_bytecode = True
 from ux_batch1 import (Fixture, Suite, add_site, backups, challenge, check, columns, install_worker,  # noqa: E402,F401
-                       installed_state, journal, menu, order, rule, state_110, versioned)
+                       installed_state, journal, menu, order, rule, state_110, versioned, without_caddy)
 
 
 # I1: the registry and the Caddyfile can disagree, for example after a manual purge and reinstall.
@@ -440,6 +442,66 @@ def free_port():
         return s.getsockname()[1]
 
 
+@contextlib.contextmanager
+def running_caddy(c, start=True):
+    """A private Caddy with its own internal CA; reload is forced, as in the unit file of the Debian package."""
+    https, http, admin = free_port(), free_port(), free_port()
+    c.config.write_text('{\n    admin 127.0.0.1:' + str(admin) + '\n    http_port ' + str(http) + '\n    https_port ' + str(https) +
+                        '\n    default_bind 127.0.0.1\n    cert_issuer internal {\n        lifetime 72h\n    }\n    skip_install_trust\n    storage file_system ' +
+                        str(c.root / 'storage') + '\n}\n')
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/service.trace"\ncase "$1" in\n'
+           ' reload) [ -e "$UX_ROOT/started" ] || exit 0\n'
+           '  "' + str(c.suite.caddy) + '" reload --force --adapter caddyfile --config "$CADDYFILE" --address 127.0.0.1:' + str(admin) + ' || exit 1\n'
+           '  [ ! -e "$UX_ROOT/fail-next-reload" ] || { rm "$UX_ROOT/fail-next-reload"; exit 1; };;\n'
+           ' is-active) echo active;; show) echo 0;; esac')
+    env = {**c.env, 'XDG_DATA_HOME': str(c.root / 'home'), 'XDG_CONFIG_HOME': str(c.root / 'home')}
+    running = []
+
+    def launch():
+        with open(c.root / 'caddy.log', 'ab') as log:
+            running.append(subprocess.Popen([str(c.suite.caddy), 'run', '--adapter', 'caddyfile', '--config', str(c.config)],
+                                            env=env, stdout=log, stderr=log))
+        wait(lambda: listening(admin), 'Caddy did not start')
+        (c.root / 'started').touch()
+    c.launch = launch
+    try:
+        if start:
+            launch()
+        yield https
+    finally:
+        for proc in running:
+            proc.terminate()
+            proc.wait(10)
+
+
+def listening(port):
+    with socket.socket() as probe:
+        return probe.connect_ex(('127.0.0.1', port)) == 0
+
+
+def wait(condition, *detail, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        check(time.monotonic() < deadline, *detail)
+        time.sleep(.1)
+
+
+def served(https, domain='alpha.test'):
+    """The certificate a visitor gets right now, or the error text. Never retries."""
+    context = ssl._create_unverified_context()
+    try:
+        with socket.create_connection(('127.0.0.1', https), timeout=5) as tcp:
+            with context.wrap_socket(tcp, server_hostname=domain) as tls:
+                return tls.getpeercert(binary_form=True)
+    except OSError as error:
+        return str(error)
+
+
+def leaf(path):
+    end = '-----END CERTIFICATE-----'
+    return ssl.PEM_cert_to_DER_cert(path.read_text().split(end, 1)[0] + end + '\n')
+
+
 def real_caddy(c):
     """A running Caddy asks for the password, and the backend never sees it."""
     seen = []
@@ -455,41 +517,183 @@ def real_caddy(c):
             pass
     server = HTTPServer(('127.0.0.1', 0), Backend)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    https, http = free_port(), free_port()
-    c.config.write_text('{\n    admin unix/' + str(c.root / 'admin.sock') + '\n    http_port ' + str(http) + '\n    https_port ' + str(https) +
-                        '\n    default_bind 127.0.0.1\n    local_certs\n    skip_install_trust\n    storage file_system ' + str(c.root / 'storage') + '\n}\n')
-    c.tool('systemctl', 'case "$1" in reload) exec "' + str(c.suite.caddy) + '" reload --adapter caddyfile --config "$CADDYFILE" --address "unix/$UX_ROOT/admin.sock";;\n'
-           ' is-active) echo active;; show) echo 0;; esac')
-    env = {**c.env, 'XDG_DATA_HOME': str(c.root / 'home'), 'XDG_CONFIG_HOME': str(c.root / 'home')}
-    with open(c.root / 'caddy.log', 'wb') as log:
-        proc = subprocess.Popen([str(c.suite.caddy), 'run', '--adapter', 'caddyfile', '--config', str(c.config)], env=env, stdout=log, stderr=log)
+    with running_caddy(c) as https:
+        real_caddy_checks(c, server, https, seen)
+    server.shutdown()
 
+
+def real_caddy_checks(c, server, https, seen):
     def ask(credentials=None):
         argv = ['/usr/bin/curl', '-ks', '--noproxy', '*', '-o', '/dev/stdout', '-w', '\n%{http_code}', '--max-time', '10', '--resolve', f'alpha.test:{https}:127.0.0.1']
         if credentials:
             argv += ['-H', 'Authorization: Basic ' + base64.b64encode(credentials.encode()).decode()]
-        return subprocess.run([*argv, f'https://alpha.test:{https}/'], capture_output=True, text=True, env=env).stdout.rsplit('\n', 1)
-    try:
-        deadline = time.monotonic() + 15
-        while not (c.root / 'admin.sock').exists() and time.monotonic() < deadline:
-            time.sleep(.1)
-        check(c.cli('add', 'alpha.test', str(server.server_port)).returncode == 0, 'add')
-        while ask() != ['backend answer', '200'] and time.monotonic() < deadline:
-            time.sleep(.2)
-        check(ask() == ['backend answer', '200'], 'open site', ask())
-        check(auth(c, '--user', 'me').returncode == 0, 'set')
-        count = len(seen)
-        check(ask() == ['', '401'] and ask('me:wrong-password') == ['', '401'] and len(seen) == count, 'must be refused', ask())
-        answer = ask('me:' + PASSWORD)
-        check(answer == ['backend answer', '200'], 'right password', answer)
-        check(len(seen) == count + 1 and not any(k.lower() == 'authorization' for k in seen[-1]), 'password reached the backend', seen[-1])
-        # Changing the backend must not open the site even for a moment.
-        check(c.cli('edit', 'alpha.test', 'localhost:' + str(server.server_port)).returncode == 0 and ask()[1] == '401', 'after edit')
-        check(auth(c, '--off').returncode == 0 and ask() == ['backend answer', '200'], 'open again')
-    finally:
-        proc.terminate()
-        proc.wait(10)
-        server.shutdown()
+        return subprocess.run([*argv, f'https://alpha.test:{https}/'], capture_output=True, text=True, env=c.env).stdout.rsplit('\n', 1)
+    deadline = time.monotonic() + 15
+    check(c.cli('add', 'alpha.test', str(server.server_port)).returncode == 0, 'add')
+    while ask() != ['backend answer', '200'] and time.monotonic() < deadline:
+        time.sleep(.2)
+    check(ask() == ['backend answer', '200'], 'open site', ask())
+    check(auth(c, '--user', 'me').returncode == 0, 'set')
+    count = len(seen)
+    check(ask() == ['', '401'] and ask('me:wrong-password') == ['', '401'] and len(seen) == count, 'must be refused', ask())
+    answer = ask('me:' + PASSWORD)
+    check(answer == ['backend answer', '200'], 'right password', answer)
+    check(len(seen) == count + 1 and not any(k.lower() == 'authorization' for k in seen[-1]), 'password reached the backend', seen[-1])
+    # Changing the backend must not open the site even for a moment.
+    check(c.cli('edit', 'alpha.test', 'localhost:' + str(server.server_port)).returncode == 0 and ask()[1] == '401', 'after edit')
+    check(auth(c, '--off').returncode == 0 and ask() == ['backend answer', '200'], 'open again')
+
+
+# Switching a site between automatic management and a fixed copy of the same certificate.
+STORED = 'storage/certificates/local/alpha.test/alpha.test.crt'
+MAY_BE_DOWN = '  ! 设置已保存，但网站可能暂时打不开，请运行：ecaddy restart\n'
+
+
+def reloads(c):
+    trace = c.root / 'service.trace'
+    count = trace.read_text().splitlines().count('reload caddy') if trace.exists() else 0
+    trace.unlink(missing_ok=True)
+    return count
+
+
+def fixed_lines(c):
+    """Which lines count as a fixed certificate."""
+    cases = {'tls a.pem b.pem': 'a.pem\tb.pem', '\t tls  "/x y/a.pem" `b c.pem` {': '/x y/a.pem\tb c.pem', 'tls a.pem b.pem # why\r': 'a.pem\tb.pem',
+             'tls "a\\"b.pem" c.pem': 'a"b.pem\tc.pem', '# tls a.pem b.pem': '', 'tls internal': '', 'tls {': '', 'tls internal {': '',
+             'tls me@example.com': '', 'tlsx a.pem b.pem': '', 'respond "tls a.pem b.pem"': '', '': ''}
+    for line, expected in cases.items():
+        (c.root / 'line').write_bytes(line.encode())
+        p = c.call('caddy_fixed_certificates "$UX_ROOT/line"')
+        check(p.returncode == 0 and p.stdout == (expected + '\n' if expected else ''), line, p)
+
+
+def fixed_reload_counts(c):
+    """Loaded twice when the fixed certificates differ in any way, once when they do not."""
+    c.certificate('alpha.test')
+    other = c.certificate('beta.test')
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/service.trace"\ncase "$1" in show) case "$*" in *User*) echo root;; *) echo 0;; esac;; is-active) echo active;;\n'
+           ' reload) [ "$(grep -c "^reload caddy" "$UX_ROOT/service.trace")" != "${FAIL_AT:-0}" ];; esac')
+    head = c.config.read_text()
+    stored = c.root / STORED.replace('/local/', '/fixture/')
+    fixed = lambda path: f'    tls {path} {path.with_suffix(".key")}\n'
+    page = lambda line, text='x': head + 'alpha.test {\n' + line + f'    respond "{text}"\n}}\n'
+
+    def edit(before, after):
+        c.config.write_text(before)
+        (c.root / 'home/new.caddy').write_text(after)
+        reloads(c)
+        p = c.call('apply_manual_caddyfile "$HOME/new.caddy"')
+        check(p.returncode == 0 and c.config.read_text() == after, p)
+        return reloads(c), p.stdout
+    none, own, beta = page(''), page(fixed(stored)), page(fixed(other))
+    for label, before, after, count in [('appears', none, own, 2), ('disappears', own, none, 2), ('another path', own, beta, 2),
+                                        ('site removed', own, head + 'after.test {\n    respond "x"\n}\n', 2),
+                                        ('unchanged', own, page(fixed(stored), 'y'), 1), ('none', none, page('', 'y'), 1),
+                                        ('only quoted', own, page(fixed(stored).replace(str(stored), f'"{stored}"')), 1),
+                                        ('only a comment', none, page('    #' + fixed(stored)), 1)]:
+        got, text = edit(before, after)
+        check(got == count and '打不开' not in text, label, got, text)
+    # The second one fails: said once, nothing is undone and the result stays a success.
+    c.env['FAIL_AT'] = '2'
+    for before, after in [(none, own), (own, none)]:
+        got, text = edit(before, after)
+        check(got == 2 and text.count(MAY_BE_DOWN) == 1, got, text)
+    # The commands, both ways.
+    c.env['FAIL_AT'] = '0'
+    c.config.write_text(head)
+    add_site(c)
+    for options, line, state in [(['--off'], True, 'off 0 fixed\n'), (['--days', '30'], False, 'on 30 active\n')]:
+        reloads(c)
+        p = c.cli('cert', 'renew', 'alpha.test', *options)
+        check(p.returncode == 0 and ('easy-caddy-fixed' in c.config.read_text()) == line, p)
+        check((c.state / 'automation/alpha.test').read_text() == state and reloads(c) == 2, options, state)
+    c.env['FAIL_AT'] = '2'
+    p = c.cli('cert', 'renew', 'alpha.test', '--off')
+    check(p.returncode == 0 and MAY_BE_DOWN in p.stdout and (c.state / 'automation/alpha.test').read_text() == 'off 0 fixed\n', p)
+
+
+def fixed_restore_counts(c):
+    c.certificate('alpha.test')
+    add_site(c)
+    automatic, fixed = c.root / 'home/automatic.tar.gz', c.root / 'home/fixed.tar.gz'
+    check(c.cli('backup', automatic).returncode == 0 and c.cli('cert', 'renew', 'alpha.test', '--off').returncode == 0 and
+          c.cli('backup', fixed).returncode == 0, 'prepare')
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/service.trace"\ncase "$1" in show) case "$*" in *User*) echo root;; *) echo 0;; esac;; is-active) echo active;;\n'
+           ' reload) case ",${FAIL_AT:-}," in *",$(grep -c "^reload caddy" "$UX_ROOT/service.trace"),"*) exit 1;; esac;; esac\nexit 0')
+    # Now fixed. The same backup again, then the other one, then back.
+    for path, count in [(fixed, 1), (automatic, 2), (fixed, 2)]:
+        reloads(c)
+        p = restore(c, path)
+        got = reloads(c)
+        check(p.returncode == 0 and got == count and '打不开' not in p.stdout, path.name, got, p)
+    c.env['FAIL_AT'] = '2'
+    p = restore(c, automatic)
+    check(p.returncode == 0 and MAY_BE_DOWN in p.stdout and '✓ 已恢复 1 个反代。' in p.stdout and 'easy-caddy-fixed' not in c.config.read_text(), p)
+    # Refused by Caddy: going back loads the old files twice as well, and says so when the last one fails.
+    again = '  ! Caddy 没能重新加载原来的配置，请运行：ecaddy restart\n'
+    before = exact(c)
+    for fail, count, told in [('1', 3, 0), ('1,3', 3, 1), ('1,2', 2, 1)]:
+        c.env['FAIL_AT'] = fail
+        reloads(c)
+        p = restore(c, fixed)
+        got = reloads(c)
+        check(p.returncode == 1 and ROLLED_BACK in p.stdout and got == count and p.stdout.count(again) == told, fail, got, p)
+        check(exact(c) == before, fail, diff(before, exact(c)))
+
+
+def fixed_real_background(c):
+    """Renewal switched off before the first certificate: the background job loads the fixed copy later."""
+    with running_caddy(c, start=False) as https:
+        check(c.cli('add', 'alpha.test', '18080').returncode == 0, 'add')
+        check(c.cli('cert', 'renew', 'alpha.test', '--off').returncode == 0, 'off')
+        check((c.state / 'automation/alpha.test').read_text() == 'off 0 waiting\n', 'waiting')
+        c.launch()
+        wait(lambda: (c.root / STORED).exists() and served(https) == leaf(c.root / STORED), 'issued', served(https))
+        p = c.execute(['/bin/bash', c.suite.script, '--certificate-maintenance'])
+        got = served(https)
+        check(p.returncode == 0 and (c.state / 'automation/alpha.test').read_text() == 'off 0 fixed\n', p)
+        check('easy-caddy-fixed' in c.config.read_text() and got == leaf(c.root / STORED), got)
+
+
+def fixed_real_manual_edit(c):
+    """A visitor-facing site keeps working when the user points it at the exported copy of its own certificate."""
+    with running_caddy(c) as https:
+        check(c.cli('add', 'alpha.test', '18080').returncode == 0, 'add')
+        wait(lambda: (c.root / STORED).exists() and served(https) == leaf(c.root / STORED), 'issued', served(https))
+        copy = c.root / 'home/exported'
+        copy.mkdir()
+        for name in ['alpha.test.crt', 'alpha.test.key']:
+            (copy / name).write_bytes((c.root / STORED).with_name(name).read_bytes())
+        candidate = c.root / 'home/new.caddy'
+        candidate.write_text(c.config.read_text().replace('alpha.test {\n', f'alpha.test {{\n\ttls "{copy}/alpha.test.crt" {copy}/alpha.test.key\n'))
+        p = c.call('apply_manual_caddyfile ' + shlex.quote(str(candidate)))
+        got = served(https)
+        check(p.returncode == 0 and c.config.read_text() == candidate.read_text() and got == leaf(c.root / STORED), got, p)
+
+
+def fixed_real_restore(c):
+    with running_caddy(c) as https:
+        check(c.cli('add', 'alpha.test', '18080').returncode == 0, 'add')
+        wait(lambda: (c.root / STORED).exists() and served(https) == leaf(c.root / STORED), 'issued', served(https))
+        automatic, fixed = c.root / 'home/automatic.tar.gz', c.root / 'home/fixed.tar.gz'
+        check(c.cli('backup', automatic).returncode == 0, 'backup')
+        p = c.cli('cert', 'renew', 'alpha.test', '--off')
+        check(p.returncode == 0 and served(https) == leaf(c.root / STORED), 'off', served(https), p)
+        check(c.cli('backup', fixed).returncode == 0, 'backup')
+        before = exact(c)
+        # The backup is loaded, then the restore fails: going back is a switch to the fixed copy as well.
+        (c.root / 'fail-next-reload').touch()
+        p = restore(c, automatic)
+        got = served(https)
+        check(p.returncode == 1 and ROLLED_BACK in p.stdout and 'ecaddy restart' not in p.stdout and exact(c) == before, p)
+        check(got == leaf(c.root / STORED), 'after going back', got)
+        # Start over with automatic management, then restore the fixed copy.
+        check(restore(c, automatic).returncode == 0 and 'easy-caddy-fixed' not in c.config.read_text(), 'automatic')
+        got = served(https)
+        check(got == leaf(c.root / STORED), 'automatic', got)
+        p = restore(c, fixed)
+        got = served(https)
+        check(p.returncode == 0 and 'easy-caddy-fixed' in c.config.read_text() and got == leaf(c.root / STORED), got, p)
 
 
 # H: undo.
@@ -703,18 +907,6 @@ def change_everything(c):
     (c.state / 'undo').mkdir()
     (c.state / 'undo/record').write_text('old record')
     return exact(c)
-
-
-def without_caddy(c):
-    """Caddy may really be installed on the test host, so removing the fixture's copy is not enough."""
-    (c.root / 'bin/caddy').unlink(missing_ok=True)
-    tools = c.root / 'tools'
-    tools.mkdir()
-    for directory in ['/usr/bin', '/bin']:
-        for tool in Path(directory).iterdir():
-            if tool.name != 'caddy' and not (tools / tool.name).is_symlink():
-                (tools / tool.name).symlink_to(tool)
-    c.env['PATH'] = f'{c.root / "bin"}:{tools}'
 
 
 def restore(c, path, *options):
@@ -1494,6 +1686,12 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('e3-shown-in-info-list-and-page', auth_shown),
          ('e2-kept-by-every-writer', auth_survives),
          ('e3-real-caddy-asks-for-password', real_caddy),
+         ('k-fixed-certificate-lines', fixed_lines),
+         ('k-second-reload-when-fixed-changes', fixed_reload_counts),
+         ('k-second-reload-on-restore', fixed_restore_counts),
+         ('k-real-caddy-background-fixes-certificate', fixed_real_background),
+         ('k-real-caddy-manual-edit', fixed_real_manual_edit),
+         ('k-real-caddy-restore-and-go-back', fixed_real_restore),
          ('h-each-action-round-trip', undo_round_trips),
          ('h-asks-first', undo_asks_first),
          ('h-menu-hint', undo_menu_hint),

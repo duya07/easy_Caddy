@@ -1972,12 +1972,15 @@ restore_rollback() {
 
 # restore_fail [退出码]：退回原样并结束整个恢复；退回途中不再理会中断
 restore_fail() {
+    local message
     trap '' INT TERM HUP
     if [ "${#RESTORE_LOG[@]}" = 0 ]; then ui_warn '没有恢复，现在的配置没有改动。'
     elif restore_rollback; then
         ui_warn '恢复没有成功，已经退回原来的配置。'
-        if [ "$RESTORE_RELOADED" = yes ] && ! systemctl reload caddy; then
-            ui_warn 'Caddy 没能重新加载原来的配置，请运行：ecaddy restart'
+        if [ "$RESTORE_RELOADED" = yes ]; then
+            message='Caddy 没能重新加载原来的配置，请运行：ecaddy restart'
+            if systemctl reload caddy; then caddy_reload_fixed_change "$RESTORE_WORK/files$CADDYFILE" "$CADDYFILE" "$message"
+            else ui_warn "$message"; fi
         fi
     else
         RESTORE_KEEP=yes
@@ -2038,6 +2041,7 @@ restore_from() (
         systemctl reload caddy || restore_fail
     fi
     trap '' INT TERM HUP
+    [ "$running" = no ] || caddy_reload_fixed_change "$RESTORE_WORK/saved$CADDYFILE" "$CADDYFILE"
     undo_clear
     restore_unlock
     rm -rf -- "$RESTORE_WORK"; RESTORE_WORK=''
@@ -3786,6 +3790,43 @@ function caddy_manual_current_matches() {
         sudo cmp -s -- "$work/original.caddy" "$CADDYFILE"
 }
 
+# caddy_fixed_certificates <Caddyfile>：每行一个“tls <证书> <私钥>”，去掉引号和缩进；注释不算
+caddy_fixed_certificates() {
+    LC_ALL=C awk '
+        {
+            sub(/\r$/, ""); rest=$0; count=0; split("", word)
+            while (count < 4) {
+                sub(/^[ \t]+/, "", rest)
+                if (rest == "" || rest ~ /^#/) break
+                quote=substr(rest, 1, 1)
+                if (quote == "\"" || quote == "`") {
+                    rest=substr(rest, 2); value=""
+                    while (rest != "" && substr(rest, 1, 1) != quote) {
+                        if (quote == "\"" && substr(rest, 1, 2) == "\\\"") rest=substr(rest, 2)
+                        value=value substr(rest, 1, 1); rest=substr(rest, 2)
+                    }
+                    rest=substr(rest, 2)
+                } else { match(rest, /^[^ \t]+/); value=substr(rest, 1, RLENGTH); rest=substr(rest, RLENGTH + 1) }
+                word[++count]=value
+            }
+            if (word[1] == "tls" && word[3] != "" && word[3] != "{" && (count == 3 || word[4] == "{")) print word[2] "\t" word[3]
+        }' "$1" 2>/dev/null
+}
+
+# caddy_reload_fixed_change <改动前> <改动后> [提示]
+#   站点在自动管理和同一张证书的固定文件之间切换时，加载一次后 TLS 可能中断，再加载一次才恢复
+#   （Caddy 2.11.9 实测：自动→固定每次都断，固定→自动约三成）。
+#   所以在加载成功之后、放锁之前调用：固定证书有任何不同才多加载一次。失败只提示，不影响已经保存的设置。
+caddy_reload_fixed_change() {
+    local before after
+    before=$(caddy_fixed_certificates "$1" | LC_ALL=C sort -u)
+    after=$(caddy_fixed_certificates "$2" | LC_ALL=C sort -u)
+    [ "$before" != "$after" ] || return 0
+    sudo systemctl reload caddy >/dev/null 2>&1 ||
+        ui_warn "${3:-设置已保存，但网站可能暂时打不开，请运行：ecaddy restart}"
+    return 0
+}
+
 function caddy_manual_commit() {
     local work=$1 backup identity submitted
     local candidate=$work/candidate.caddy
@@ -3812,6 +3853,7 @@ function caddy_manual_commit() {
     fi
     identity=$(stat -c '%d:%i:%u:%g:%a:%s:%y:%z' -- "$CADDYFILE") || return 1
     if sudo systemctl reload caddy > "$work/reload.log" 2>&1; then
+        caddy_reload_fixed_change "$work/original.caddy" "$candidate"
         printf 'Caddy 配置已校验并加载；自动反代注册表保持原样，手工站点不会登记。\n备份：%s\n' "$backup"
         rm -rf -- "$work"; return 0
     fi

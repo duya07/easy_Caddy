@@ -135,25 +135,35 @@ esac
         policies=data['apps']['tls']['automation']['policies']
         assert any('alpha.test' in x.get('subjects',[]) and abs(x.get('renewal_window_ratio',0)-2/3)<.00001 for x in policies)
         checks.append('days-window-is-applied-in-running-Caddy')
-        context=ssl.create_default_context(cafile=str(storage/'pki/authorities/local/root.crt'))
-        with socket.create_connection(('127.0.0.1',https_port),timeout=5) as tcp:
-            with context.wrap_socket(tcp,server_hostname='alpha.test') as tls:
-                tls.sendall(b'GET / HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n')
-                received=b''
-                while True:
-                    part=tls.recv(8192)
-                    if not part:break
-                    received+=part
-        assert b'404' in received.split(b'\r\n',1)[0] and b'managed for certificate issuance' in received
+        def visit(expected):
+            # One immediate attempt, no retries: the site must never go down.
+            context=ssl.create_default_context(cafile=str(storage/'pki/authorities/local/root.crt'))
+            with socket.create_connection(('127.0.0.1',https_port),timeout=5) as tcp:
+                with context.wrap_socket(tcp,server_hostname='alpha.test') as tls:
+                    served=tls.getpeercert(binary_form=True)
+                    tls.sendall(b'GET / HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n')
+                    received=b''
+                    while True:
+                        part=tls.recv(8192)
+                        if not part:break
+                        received+=part
+            assert b'404' in received.split(b'\r\n',1)[0] and b'managed for certificate issuance' in received
+            leaf=expected.read_text().split('-----END CERTIFICATE-----',1)[0]+'-----END CERTIFICATE-----\n'
+            assert served==ssl.PEM_cert_to_DER_cert(leaf),'unexpected certificate served'
+        visit(cert)
         checks.append('verified-TLS-SNI-and-real-HTTP-response')
         call('certificate_automation_set alpha.test off 0')
         fixed=runtime()['apps']['tls']['certificates']['load_files']
         assert any('easy-caddy-fixed' in x.get('certificate','') for x in fixed)
         assert (root/'state/automation/alpha.test').read_text().strip()=='off 0 fixed'
         checks.append('disable-reloads-real-Caddy-with-fixed-certificate')
+        visit(Path(next(x['certificate'] for x in fixed if 'easy-caddy-fixed' in x.get('certificate',''))))
+        checks.append('site-still-serves-HTTPS-right-after-disable')
         call('certificate_automation_set alpha.test on 2')
         assert not runtime()['apps']['tls'].get('certificates',{}).get('load_files')
         checks.append('reenable-removes-static-loader-in-running-Caddy')
+        visit(cert)
+        checks.append('site-still-serves-HTTPS-right-after-reenable')
         p=call('certificate_main_summary')
         assert '1/1' in p.stdout and '已复制' in p.stdout
         checks.append('main-summary-displays-ready-certificate')
