@@ -485,12 +485,17 @@ function caddy_restore_transaction() {
 # Caddy 的报错会带出配置里的内容，密码哈希不能显示出来
 caddy_hide_hashes() { sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g'; }
 
-# caddy_check_config <Caddyfile>：检查有没有写错，不写任何文件；出错时输出原因
-#   caddy validate 会以 root 建好日志文件（Caddy 自己反而打不开）、生成内部 CA，
-#   所以先转成 JSON，只去掉会写盘的部分（日志写到哪、存储、内部 CA）再校验。
-#   返回 0 没有错，1 有错，2 只确认了写法（缺 jq，或配置离不开内部 CA）
-caddy_check_config() {
-    local json clean message pid
+# caddy validate 会以 root 建好日志文件（Caddy 自己反而打不开）、生成内部 CA，
+#   所以先转成 JSON，只去掉会写盘的部分（日志写到哪、存储）再校验。
+CADDY_CHECK_FILTER='del(.storage, .apps.tls.encrypted_client_hello, .apps.tls.certificates.automate) |
+    if .logging.sink then del(.logging.sink.writer) else . end |
+    if .logging.logs then .logging.logs |= map_values(del(.writer)) else . end |
+    if .apps.tls.automation.policies then .apps.tls.automation.policies |= map(del(.storage)) else . end |
+    if .apps.http.servers then .apps.http.servers[].automatic_https = {disable: true} else . end'
+
+# caddy_config_json <Caddyfile>：输出转换后的 JSON；写法有错时改为输出原因，返回 1
+caddy_config_json() {
+    local json message pid
     if ! json=$(caddy adapt --adapter caddyfile --config "$1" 2>/dev/null); then
         message=$(caddy adapt --adapter caddyfile --config "$1" 2>&1 >/dev/null)
         # 用到环境变量时，换成正在运行的服务的环境再试
@@ -498,18 +503,41 @@ caddy_check_config() {
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] && json=$(caddy_adapt_service_environment "$pid" "$1" 2>/dev/null) || {
             printf '%s\n' "$message"; return 1; }
     fi
-    clean=$(jq -c 'del(.storage, .apps.pki, .apps.tls.encrypted_client_hello, .apps.tls.certificates.automate) |
-        if .logging.sink then del(.logging.sink.writer) else . end |
-        if .logging.logs then .logging.logs |= map_values(del(.writer)) else . end |
-        if .apps.tls.automation.policies then .apps.tls.automation.policies |= map(del(.storage) |
+    printf '%s\n' "$json"
+}
+
+# caddy_check_config <Caddyfile>：检查有没有写错，不写任何文件；出错时输出原因
+#   返回 0 没有错，1 有错，2 只确认了写法（缺 jq，或配置离不开内部 CA）
+caddy_check_config() {
+    local json clean message
+    json=$(caddy_config_json "$1") || { printf '%s\n' "$json"; return 1; }
+    clean=$(jq -c "$CADDY_CHECK_FILTER"' | del(.apps.pki) |
+        if .apps.tls.automation.policies then .apps.tls.automation.policies |= map(
             if .issuers then .issuers |= map(select(.module != "internal")) else . end |
-            if .issuers == [] then del(.issuers) else . end) else . end |
-        if .apps.http.servers then .apps.http.servers[].automatic_https = {disable: true} else . end' <<< "$json" 2>/dev/null) || return 2
-    ! grep -Eq '"(acme_server|internal|pki_root|pki_intermediate)"' <<< "$clean" || return 2
+            if .issuers == [] then del(.issuers) else . end) else . end' <<< "$json" 2>/dev/null) || return 2
+    # 压缩后的 JSON 里，正文中的引号都带反斜杠，不会被误认
+    ! grep -Eq '"(handler":"acme_server|module":"internal|provider":"pki_(root|intermediate))"' <<< "$clean" || return 2
     message=$(caddy validate --config - <<< "$clean" 2>&1) && return 0
     [[ "$message" != *'open -:'* ]] || return 2
     printf '%s\n' "$message"; return 1
 }
+
+# caddy_check_config_full <Caddyfile>：同上，但离不开内部 CA 的配置也完整校验，
+#   CA 和存储放在用完就删的临时目录。只有缺 jq 或 Caddy 太旧时才返回 2
+caddy_check_config_full() (
+    local message code json clean scratch
+    message=$(caddy_check_config "$1"); code=$?
+    [ "$code" = 2 ] || { [ -z "$message" ] || printf '%s\n' "$message"; return "$code"; }
+    json=$(caddy_config_json "$1") || { printf '%s\n' "$json"; return 1; }
+    scratch=$(mktemp -d) || return 2
+    trap 'rm -rf -- "$scratch"' EXIT
+    clean=$(jq -c --arg root "$scratch/storage" "$CADDY_CHECK_FILTER"' | .storage = {module: "file_system", root: $root} |
+        if .apps.pki.certificate_authorities then .apps.pki.certificate_authorities |= map_values(del(.storage)) else . end' \
+        <<< "$json" 2>/dev/null) || return 2
+    message=$(XDG_DATA_HOME=$scratch/data caddy validate --config - <<< "$clean" 2>&1) && return 0
+    [[ "$message" != *'open -:'* ]] || return 2
+    printf '%s\n' "$message"; return 1
+)
 
 # The adapter resolves imports relative to its input file, not the shell cwd.
 # Keep a private validation copy beside live; never place candidate bytes in live.
@@ -520,7 +548,7 @@ function caddy_validate_live_context() (
     sudo cp -- "$candidate" "$validation" || return 1
     local message code=2
     # 非 root 读不了这份副本，仍由 sudo 完整校验
-    if [ "$EUID" = 0 ]; then message=$(caddy_check_config "$validation"); code=$?; fi
+    if [ "$EUID" = 0 ]; then message=$(caddy_check_config_full "$validation"); code=$?; fi
     if [ "$code" = 2 ]; then message=$(sudo caddy validate --adapter caddyfile --config "$validation" 2>&1); code=$?; fi
     if [ "$code" = 0 ]; then
         printf '  配置检查通过，Caddy 可以读取这份配置。\n'
@@ -2038,7 +2066,7 @@ restore_from() (
     trap '' PIPE
     trap 'restore_fail 130' INT; trap 'restore_fail 143' TERM; trap 'restore_fail 129' HUP
     restore_plan && restore_swap || restore_fail
-    message=$(caddy_check_config "$CADDYFILE"); code=$?
+    message=$(caddy_check_config_full "$CADDYFILE"); code=$?
     if [ "$code" = 2 ]; then message=$(caddy validate --adapter caddyfile --config "$CADDYFILE" 2>&1); code=$?; fi
     if [ "$code" != 0 ]; then
         printf '备份里的配置没有通过检查。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2
@@ -5672,7 +5700,7 @@ ecaddy_cli() {
             else certificate_error '重新加载失败，可运行 ecaddy check 查看配置问题，或 ecaddy logs 查看日志。'; return 1; fi ;;
         check)
             ecaddy_need_caddy || return 1
-            message=$(caddy_check_config "$CADDYFILE"); rc=$?
+            message=$(caddy_check_config_full "$CADDYFILE"); rc=$?
             case "$rc" in
                 0) ui_ok 'Caddyfile 没有写错。' ;;
                 2) ui_warn '写法没有错，但有些设置只有 Caddy 加载时才知道对不对。' ;;

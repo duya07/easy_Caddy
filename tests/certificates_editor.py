@@ -143,7 +143,8 @@ if tool == 'caddy':
         fail('Caddy daemon/reload operations prohibited')
     if '--config' in args:
         config = pathlib.Path(args[args.index('--config') + 1])
-        if not config.is_relative_to(root):
+        # '-' is standard input, not a file.
+        if str(config) != '-' and not config.is_relative_to(root):
             fail('Caddy config is outside isolated case')
     if args and args[0] == 'adapt' and os.environ.get('TEST_ADAPT_JSON'):
         log('simulated-adapt', fixture=os.environ['TEST_ADAPT_JSON'])

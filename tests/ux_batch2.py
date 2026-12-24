@@ -345,7 +345,8 @@ def auth_no_leak(c):
 def auth_errors_hide_hash(c):
     text = site(c, proxy(LOCAL))
     (c.root / 'bin/caddy').unlink()
-    c.tool('caddy', 'if [ "$1" = validate ]; then for x; do f=$x; done; grep -oE "me .2a.*" "$f" | sed "s/^/Error: File to import not found: /; s/$/, at x:3/" >&2; exit 1; fi\n'
+    # Real Caddy reports this while adapting the file.
+    c.tool('caddy', 'for x; do f=$x; done\nif [ "$1" = adapt ] && [ -f "$f" ] && grep -qE "me .2a" "$f"; then grep -oE "me .2a.*" "$f" | sed "s/^/Error: File to import not found: /; s/$/, at x:3/" >&2; exit 1; fi\n'
            'exec "' + str(c.suite.caddy) + '" "$@"')
     p = auth(c, '--user', 'me')
     check(p.returncode == 1 and 'File to import not found: me ***, at x:3' in p.stderr and '$2a$' not in p.stdout + p.stderr, p)
@@ -355,8 +356,12 @@ def auth_errors_hide_hash(c):
 def auth_old_directive(c):
     site(c, proxy(LOCAL))
     (c.root / 'bin/caddy').unlink()
-    c.tool('caddy', 'case "$1" in adapt) if grep -q "basic_auth {"; then echo "unrecognized directive: basic_auth" >&2; exit 1; fi;; esac\n'
-           '[ "$1" = adapt ] || exec "' + str(c.suite.caddy) + '" "$@"')
+    # The probe comes from standard input, the real configuration from a file.
+    c.tool('caddy', 'for x; do f=$x; done\n'
+           'if [ "$1" = adapt ]; then if [ "$f" = - ]; then text=$(cat); else text=$(cat "$f"); fi\n'
+           '  case "$text" in *"basic_auth {"*) echo "unrecognized directive: basic_auth" >&2; exit 1;; esac\n'
+           '  [ "$f" != - ] || exit 0; fi\n'
+           'exec "' + str(c.suite.caddy) + '" "$@"')
     p = auth(c, '--user', 'me')
     check(p.returncode == 0 and '    basicauth {\n' in c.config.read_text() and 'basic_auth' not in c.config.read_text(), p)
     check('  密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout, 'recognised')
@@ -1367,8 +1372,15 @@ def check_command(c):
     p = c.cli('check')
     check(p.returncode == 0 and p.stdout == '  ✓ Caddyfile 没有写错。\n' and not p.stderr, p)
     check(exact(c) == before and not (c.root / 'made.log').exists(), 'a check must not write', diff(before, exact(c)))
-    c.config.write_text(text + 'ca.test {\n    acme_server\n}\n')
+    for more in ['word.test {\n    respond "internal"\n}\n', 'ca.test {\n    acme_server\n}\n']:
+        c.config.write_text(text + more)
+        before = exact(c)
+        p = c.cli('check')
+        check(p.returncode == 0 and p.stdout == '  ✓ Caddyfile 没有写错。\n', p)
+        check(exact(c) == before and not (c.root / 'made.log').exists(), 'a check must not write', diff(before, exact(c)))
+    c.tool('jq', 'exit 1')
     p = c.cli('check')
+    (c.root / 'bin/jq').unlink()
     check(p.returncode == 0 and p.stdout == '  ! 写法没有错，但有些设置只有 Caddy 加载时才知道对不对。\n', p)
     for wrong, reason in [('other.test {\n    no_such_directive\n}\n', 'no_such_directive'), ('other.test {\n    tls /none.crt /none.key\n}\n', '/none.crt'),
                           ('other.test {\n    log {\n        output file ' + str(c.root / 'made.log') + '\n        level NOPE\n    }\n}\n', 'log level'),
@@ -1386,6 +1398,24 @@ def edit_leaves_no_root_logs(c):
     candidate.write_text(text)
     p = c.call('apply_manual_caddyfile ' + shlex.quote(str(candidate)))
     check(p.returncode == 0 and c.config.read_text() == text and not (c.root / 'made.log').exists(), p)
+    # These need the internal CA, or only look like it: checked completely, but with storage that is thrown away.
+    temporary = c.root / 'temporary'
+    temporary.mkdir()
+    c.env.update(TMPDIR=str(temporary), XDG_DATA_HOME=str(c.root / 'home/data'))
+    for more in ['word.test {\n    respond "internal"\n}\n', 'ca.test {\n    tls internal\n    acme_server\n}\n']:
+        candidate.write_text(text + more)
+        p = c.call('apply_manual_caddyfile ' + shlex.quote(str(candidate)))
+        check(p.returncode == 0 and c.config.read_text() == text + more and not (c.root / 'made.log').exists(), p)
+        check(not list(temporary.iterdir()) and not (c.root / 'home/data').exists() and not list((c.root / 'storage').iterdir()), 'left behind')
+        good = c.config.read_bytes()
+        candidate.write_text(text + more + 'other.test {\n    tls /none.crt /none.key\n}\n')
+        p = c.call('apply_manual_caddyfile ' + shlex.quote(str(candidate)))
+        check(p.returncode != 0 and '/none.crt' in p.stdout + p.stderr and c.config.read_bytes() == good, p)
+        output = c.root / 'home/ca.tar.gz'
+        check(c.cli('backup', output).returncode == 0, 'backup')
+        p = restore(c, output)
+        check(p.returncode == 0 and not (c.root / 'made.log').exists() and not list(temporary.iterdir()), p)
+        output.unlink()
     # Any other change to a file with logs, too.
     p = c.cli('add', 'new.test', '18081')
     check(p.returncode == 0 and not (c.root / 'made.log').exists(), p)
