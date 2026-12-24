@@ -331,7 +331,8 @@ function validate_remote_upstream() {
 # awk 只定位词法 token 的字节范围；真正的裁剪由 head/tail 完成，保留 EOF/CRLF。
 # 花括号仅在独立的未引用 token 时计入结构；引号/反引号/占位符不是块边界。
 # 顶层 import、动态地址、共享地址及不完整边界无法安全编辑时失败。
-# mode=check: 无重复返回0，有目标返回10；mode=delete: 输出开始/结束字节。
+# mode=check: 无重复返回0，有目标返回10；mode=delete: 输出开始/结束字节；
+# mode=lines: 输出站点块里直接从顶层开始的行号（不含嵌套块、多行引号和续行里的行）。
 #--------------------------------------------
 function caddy_site_span() {
     local source=$1 domain=$2 mode=$3 size
@@ -393,6 +394,7 @@ function caddy_site_span() {
     }
     BEGIN { sub(/\.$/, "", wanted); depth=0; quote=""; token=""; offset=0 }
     {
+        if (deleting && depth==1 && quote=="" && text !~ /\\\r?$/) lines=lines NR "\n"
         text=$0; line_end=offset+length(text)
         if (line_end<total) line_end++
         for (i=1;i<=length(text);i++) {
@@ -431,7 +433,8 @@ function caddy_site_span() {
         if (bad) exit 2
         if (mode=="check") { if (found) exit 10; exit 0 }
         if (found!=1) { error("未找到唯一目标站点，未编辑。"); exit 2 }
-        print begin, end
+        if (mode=="lines") printf "%s", lines
+        else print begin, end
     }' "$source"
 }
 
@@ -488,6 +491,8 @@ function caddy_validate_live_context() (
     if message=$(sudo caddy validate --adapter caddyfile --config "$validation" 2>&1); then
         printf '  配置检查通过，Caddy 可以读取这份配置。\n'
     else
+        # Caddy 的报错会带出配置里的内容，密码哈希不能显示出来
+        message=$(sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g' <<< "$message")
         printf '配置检查没有通过，原文件不会被替换。具体原因：\n%s\n' "$message" >&2
         return 1
     fi
@@ -532,8 +537,8 @@ function caddy_commit_transaction() (
 # 写入配置并生效（本地端口与远程网址共用）
 #--------------------------------------------
 function apply_reverse_proxy() {
-    # 第三个参数 replace：域名已登记时改为新的后端（保留脚本管理的证书续签段）
-    local domain=$1 upstream=$2 mode=${3:-add} work cfg_line cfg_domain wanted rc port adopted=0 replaced=0 lineno=0 old_line=0
+    # 第三个参数 replace：域名已登记时改为新的后端，只换脚本生成的那一段 reverse_proxy
+    local domain=$1 upstream=$2 mode=${3:-add} work cfg_line cfg_domain wanted rc port adopted=0 replaced=0 lineno=0 old_line=0 old_upstream=''
     validate_proxy_domain "$domain" || return 1
     validate_remote_upstream "$upstream" || return 1
     work=$(mktemp -d) || { echo "错误：无法创建配置暂存目录。"; return 1; }
@@ -551,7 +556,7 @@ function apply_reverse_proxy() {
                 echo "错误：域名 ${domain} 已经有反向代理了。要换后端请选择“修改”，或先删除再添加。"
                 sudo rm -rf "$work"; return 1
             fi
-            old_line=$lineno
+            old_line=$lineno; old_upstream=${cfg_line#* -> }
         fi
     done < "$work/original.registry"
     caddy_site_span "$work/original.caddy" "$domain" check
@@ -562,18 +567,18 @@ function apply_reverse_proxy() {
             echo "错误：未能更新登记，配置未改动。"; sudo rm -rf "$work"; return 1
         fi
     elif [ "$old_line" != 0 ]; then
-        # 旧站点里的续签设置要带到新站点
-        if ! caddy_site_text "$work/original.caddy" "$domain" > "$work/site.txt"; then
+        if [ "$rc" != 10 ]; then
             echo "错误：在 Caddyfile 里找不到 ${domain} 的站点块，未修改。"; sudo rm -rf "$work"; return 1
         fi
-        certificate_site_policy "$work/site.txt" "$domain" > "$work/policy.txt"
-        [ "$?" -le 1 ] || { echo "错误：${domain} 的证书设置标记不完整，未修改。"; sudo rm -rf "$work"; return 1; }
-        if ! remove_proxy_block "$domain" "$work/original.caddy" "$work/candidate.caddy" ||
-            ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
+        if ! proxy_replace_backend "$work/original.caddy" "$work/candidate.caddy" "$domain" "$old_upstream" "$upstream"; then
+            ui_warn "$domain 的反代写法被手动改过，脚本不敢自动改。"
+            ui_sub '请用 ecaddy caddyfile 直接改后端地址。'
+            sudo rm -rf "$work"; return 1
+        fi
+        if ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
             echo "错误：未能安全替换旧的反代，配置未改动。"; sudo rm -rf "$work"; return 1
         fi
-        replaced=1; adopted=1
-        rc=0
+        replaced=1; rc=0
     fi
     if [ "$rc" -eq 10 ]; then
         # 之前“单独申请证书”留下的占位站点：换成反代，并保留其中的续签设置。
@@ -586,7 +591,7 @@ function apply_reverse_proxy() {
     elif [ "$rc" -ne 0 ]; then
         sudo rm -rf "$work"; return 1
     fi
-    if ! {
+    if [ "$replaced" = 0 ] && ! {
         if [ -s "$work/candidate.caddy" ] && [ -n "$(tail -c 1 "$work/candidate.caddy")" ]; then printf '\n'; fi
         if [ "$adopted" = 1 ] && [ -s "$work/policy.txt" ]; then
             build_proxy_block_with_policy "$domain" "$upstream" "$work/policy.txt"
@@ -619,6 +624,43 @@ function apply_reverse_proxy() {
         ui_sub "后端网址（${upstream}）状态：$(check_remote_upstream "$upstream")"
     fi
     return 0
+}
+
+# proxy_replace_backend <输入> <输出> <域名> <旧后端> <新后端>
+#   在站点块顶层找到脚本生成的那一段 reverse_proxy，只换这一段，其余逐字节不变。
+#   比较时不看每行首尾空白（容忍 caddy fmt 和 CRLF）；找不到或不止一处时返回 1。
+function proxy_replace_backend() {
+    local input=$1 output=$2 domain=$3 old=$4 new=$5 lines size span begin end first indent unit eol='' line
+    lines=$(caddy_site_span "$input" "$domain" lines) && size=$(wc -c < "$input") || return 1
+    span=$(LC_ALL=C awk -v total="$size" '
+        function trim(value) {gsub(/^[ \t\r]+|[ \t\r]+$/, "", value); return value}
+        FNR == 1 {file++}
+        file == 1 {top[$1]=1; next}
+        file == 2 {wanted[++count]=trim($0); next}
+        {text[FNR]=trim($0); start[FNR]=offset; offset+=length($0)+1; finish[FNR]=offset; last=FNR}
+        END {
+            for (i=1; i<=last; i++) {
+                if (!(i in top)) continue
+                for (j=1; j<=count && text[i+j-1] == wanted[j]; j++) ;
+                if (j > count) {found++; begin=start[i]; end=finish[i+count-1]}
+            }
+            if (found != 1) exit 1
+            print begin, (end > total ? total : end)
+        }' <(printf '%s\n' "$lines") <(build_proxy_block "$domain" "$old" | sed '1d;$d') "$input") || return 1
+    read -r begin end <<< "$span"
+    IFS= read -r first < <(tail -c "+$((begin + 1))" -- "$input")
+    # 新写法沿用原来的缩进和换行符
+    indent=${first%%[![:space:]]*}; unit='    '
+    [[ "$indent" != *$'\t'* ]] || unit=$'\t'
+    [[ "$first" != *$'\r' ]] || eol=$'\r'
+    {
+        head -c "$begin" -- "$input" &&
+            build_proxy_block "$domain" "$new" | sed '1d;$d' | while IFS= read -r line; do
+                line=${line#'    '}
+                [[ "$line" != '    '* ]] || line=$unit${line#'    '}
+                printf '%s%s%s\n' "$indent" "$line" "$eol"
+            done && tail -c "+$((end + 1))" -- "$input"
+    } > "$output"
 }
 
 # registry_without_line <源> <输出> <物理行号>：按字节去掉注册表中的一行
@@ -1012,13 +1054,14 @@ function ui_status_paint() {
 # proxy_print_registry_table <yes|no>：编号与 proxy_pick_domain 一致
 #   yes 时探测后端：同时开始（最多 32 个一批），按登记顺序输出
 proxy_print_registry_table() (
-    local probe=$1 line upstream label index work='' status cols width
+    local probe=$1 line upstream label index work='' status cols width protected auth=no note
     local -a lines=() pids=()
     [ -f "$PROXY_CONFIG_FILE" ] && [ ! -L "$PROXY_CONFIG_FILE" ] || return 0
     while IFS= read -r line || [ -n "$line" ]; do
         [[ "$line" == *' -> '* ]] && lines+=("$line")
     done < "$PROXY_CONFIG_FILE"
     _ui_cols cols
+    ! grep -Eq 'basic_?auth|forward_auth|easy-caddy-auth-' "$CADDYFILE" 2>/dev/null || auth=yes
     if [ "$probe" = yes ]; then
         work=$(mktemp -d) || return 1
         trap 'rm -rf -- "$work"' EXIT
@@ -1038,12 +1081,23 @@ proxy_print_registry_table() (
             wait "${pids[index]}" 2>/dev/null
             status=$(cat -- "$work/$index")
         fi
+        protected='' note=''
+        if [ "$auth" = yes ]; then
+            proxy_auth_read "${lines[index]%% -> *}"
+            case "$PROXY_AUTH_STATE" in
+                set|manual) protected='需要密码' ;;
+                none) ;;
+                *) proxy_site_missing "${lines[index]%% -> *}" || note="密码  $(proxy_auth_describe)" ;;
+            esac
+        fi
         printf '       '; ui_paint 90 '→ '; printf '%s' "$upstream"
         # 终端里一行放不下时，说明和状态放到下一行
-        _ui_width "       → $upstream  $label${status:+  ● $status}" width
+        _ui_width "       → $upstream  $label${status:+  ● $status}${protected:+  $protected}" width
         if [ -t 1 ] && [ "$width" -gt "$cols" ]; then printf '\n       '; else printf '  '; fi
         ui_paint 90 "$label"
         if [ -n "$status" ]; then printf '  '; ui_status_paint "$status"; fi
+        if [ -n "$protected" ]; then printf '  '; ui_paint 90 "$protected"; fi
+        if [ -n "$note" ]; then printf '\n       '; ui_paint 33 "$note"; fi
         printf '\n'
     done
 )
@@ -1123,9 +1177,193 @@ show_reverse_proxies() (
 )
 
 #--------------------------------------------
+# 访问密码：只存在 Caddyfile 的站点块里，由一对标记行圈出，没有另外的状态文件
+#--------------------------------------------
+# proxy_auth_read <域名> [Caddyfile]：结果放在 PROXY_AUTH_STATE
+#   set 脚本设置的（用户名在 PROXY_AUTH_USER）；none 没有；manual 有手写的登录设置；
+#   broken 标记不完整；unknown 站点找不到或写法复杂
+#   PROXY_AUTH_SPAN：标记段的起止字节；没有标记段时起止相同，是可以插入的位置
+proxy_auth_read() {
+    local domain=${1,,} file=${2:-$CADDYFILE} span start finish result begin end
+    domain=${domain%.}
+    PROXY_AUTH_STATE=unknown PROXY_AUTH_USER='' PROXY_AUTH_SPAN=''
+    [ -f "$file" ] && span=$(caddy_site_span "$file" "$domain" delete 2>/dev/null) || return 0
+    read -r start finish <<< "$span"
+    result=$(head -c "$finish" -- "$file" | tail -c "+$((start + 1))" | LC_ALL=C awk -v domain="$domain" '
+        {
+            begin=offset; offset+=length($0)+1
+            text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)
+            word=text; sub(/[ \t{].*/, "", word)
+        }
+        NR == 1 {if (text !~ /\{([ \t]+#.*)?$/) odd=1; insert=offset; next}
+        text ~ /^# easy-caddy-auth-/ {
+            if (text == "# easy-caddy-auth-begin " domain && !seen) {seen=inside=1; first=begin; next}
+            if (text == "# easy-caddy-auth-end " domain && inside) {inside=0; last=offset; next}
+            bad=1; next
+        }
+        inside {body[++count]=text; if (word ~ /^basic_?auth$/) kept=1; next}
+        word ~ /^(basic_?auth|forward_auth)$/ {manual=1}
+        text == "# easy-caddy-certificate-policy-end " domain {insert=offset}
+        END {
+            if (bad || inside || odd) {print "broken"; exit}
+            if (!seen) {print (manual ? "manual" : "none"), insert, insert; exit}
+            split(body[2], entry, /[ \t]+/)
+            if (count != 4 || body[1] !~ /^basic_?auth \{$/ || body[3] != "}" || body[4] != "request_header -Authorization" ||
+                entry[1] !~ /^[A-Za-z0-9._-]+$/ || length(entry[2]) != 60 ||
+                body[2] !~ /^[^ \t]+[ \t]+\$2[aby]\$[0-9][0-9]\$[.\/A-Za-z0-9]+$/) {print (kept ? "manual" : "broken"); exit}
+            print (manual ? "manual" : "set"), first, last, entry[1]
+        }')
+    read -r PROXY_AUTH_STATE begin end PROXY_AUTH_USER <<< "$result"
+    [ -z "$end" ] || PROXY_AUTH_SPAN="$begin $end"
+    [ -z "$PROXY_AUTH_SPAN" ] || PROXY_AUTH_SPAN="$((start + begin)) $((start + end))"
+}
+
+# proxy_auth_describe：把 proxy_auth_read 的结果写成一句话
+proxy_auth_describe() {
+    case "$PROXY_AUTH_STATE" in
+        set) printf '已设置，用户名 %s' "$PROXY_AUTH_USER" ;;
+        none) printf '未设置' ;;
+        manual) printf '已设置（手写）' ;;
+        *) printf '读不到，请检查 Caddyfile' ;;
+    esac
+}
+
+# proxy_auth_editable <域名>：手写的登录设置和不完整的标记都不自动改
+proxy_auth_editable() {
+    case "$PROXY_AUTH_STATE" in
+        set|none) return 0 ;;
+        manual) ui_warn '这个网站里已经有手写的登录设置，脚本不会改它。'; ui_sub '请用 ecaddy caddyfile 修改。' ;;
+        *) ui_warn "读不到 $1 的密码设置，没有改动。"; ui_sub '请用 ecaddy caddyfile 检查这个站点。' ;;
+    esac
+    return 1
+}
+
+# proxy_auth_commit <域名> <用户名> <哈希>：写入标记段；用户名和哈希为空时去掉
+proxy_auth_commit() {
+    local domain=${1,,} user=$2 hash=$3 directive=basic_auth work begin end
+    domain=${domain%.}
+    if [ -n "$hash" ] && ! printf 'probe.invalid {\n    basic_auth {\n        %s %s\n    }\n}\n' "$user" "$hash" |
+        caddy adapt --adapter caddyfile --config - >/dev/null 2>&1; then
+        directive=basicauth   # Caddy 2.8 之前的写法
+    fi
+    work=$(mktemp -d) || return 1
+    if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
+    proxy_auth_read "$domain" "$work/original.caddy"
+    if ! proxy_auth_editable "$domain"; then sudo rm -rf "$work"; return 1; fi
+    read -r begin end <<< "$PROXY_AUTH_SPAN"
+    if ! {
+        head -c "$begin" -- "$work/original.caddy" && {
+            [ -z "$hash" ] || printf '%s\n' "    # easy-caddy-auth-begin $domain" "    $directive {" "        $user $hash" '    }' \
+                '    request_header -Authorization' "    # easy-caddy-auth-end $domain"
+        } && tail -c "+$((end + 1))" -- "$work/original.caddy"
+    } > "$work/candidate.caddy"; then
+        echo '错误：生成候选配置失败。'; sudo rm -rf "$work"; return 1
+    fi
+    caddy_commit_transaction "$work"
+}
+
+# proxy_auth_user_problem <用户名>：不能用时输出原因并返回 0
+proxy_auth_user_problem() {
+    if [[ ! "$1" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then printf '用户名只能用字母、数字、点、横线和下划线，最多 32 位。'
+    elif [ "${1,,}" = import ]; then printf '这个用户名不能用，请换一个。'   # Caddy 会当成 import 指令
+    else return 1; fi
+}
+
+# 只在 proxy_auth_set 里调用：密码从外层变量读，不作为参数传递
+proxy_auth_password_problem() {
+    local bytes
+    bytes=$(LC_ALL=C; printf '%s' "${#password}")
+    local LC_ALL=C.UTF-8
+    if [[ "$password" =~ [[:cntrl:]] ]]; then printf '密码里有不能识别的字符。'
+    elif [ "${#password}" -lt 8 ]; then printf '密码太短，至少 8 位。'
+    elif [ "$bytes" -gt 72 ]; then printf '密码太长，请缩短一些。'
+    else return 1; fi
+}
+
+# proxy_auth_read_secret <变量名> <提示>
+proxy_auth_read_secret() {
+    printf '  '; ui_paint '1;36' '› '; printf '%s' "$2"
+    IFS= read -rs "$1" || { printf '\n'; ui_warn '输入结束，已取消。'; return 1; }
+    printf '\n'
+}
+
+proxy_auth_interrupted() {
+    [ -z "$saved" ] || stty "$saved"
+    printf '\n'
+    trap - "$1"; kill -s "$1" "$BASHPID"
+}
+
+# proxy_auth_set <域名> [用户名]：读密码并写入。终端里提问；否则从标准输入读一行
+#   明文只留在这个子 shell 的变量里：不导出、不进参数、不写文件（也不能用 here-string，它可能落到临时文件）
+proxy_auth_set() (
+    set +ax
+    local +x password='' again='' hash=''
+    local domain=$1 user=${2:-} problem saved=''
+    if ui_interactive; then
+        saved=$(stty -g 2>/dev/null) || saved=''
+        trap 'proxy_auth_interrupted INT' INT
+        trap 'proxy_auth_interrupted TERM' TERM
+        trap 'proxy_auth_interrupted HUP' HUP
+        while [ -z "$user" ]; do
+            ui_read user '用户名：' || { ui_warn '输入结束，已取消。'; return 1; }
+            user=$(proxy_trim "$user")
+            if problem=$(proxy_auth_user_problem "$user"); then ui_warn "$problem"; user=''; fi
+        done
+        while true; do
+            proxy_auth_read_secret password '密码（至少 8 位，输入时不显示）：' || return 1
+            if problem=$(proxy_auth_password_problem); then ui_warn "$problem"; continue; fi
+            proxy_auth_read_secret again '再输一遍：' || return 1
+            [ "$password" != "$again" ] || break
+            ui_warn '两次输入不一样，请重新输入。'
+        done
+    else
+        IFS= read -r password || :
+        if problem=$(proxy_auth_password_problem); then certificate_error "$problem"; return 1; fi
+    fi
+    hash=$(printf '%s\n' "$password" | caddy hash-password --algorithm bcrypt 2>/dev/null)
+    password='' again=''
+    problem='^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
+    if [[ ! "$hash" =~ $problem ]]; then certificate_error 'Caddy 没能处理这个密码，没有改动。'; return 1; fi
+    proxy_auth_commit "$domain" "$user" "$hash" || return 1
+    ui_ok "访问密码已设置：$domain"
+)
+
+proxy_auth_off() {
+    proxy_auth_read "$1"
+    proxy_auth_editable "$1" || return 1
+    if [ "$PROXY_AUTH_STATE" = none ]; then ui_sub "$1 没有设置访问密码。"; return 0; fi
+    proxy_auth_commit "$1" '' '' || return 1
+    ui_ok "访问密码已取消，任何人都能打开：$1"
+}
+
+# proxy_auth_menu <域名>：站点页和 ecaddy auth 共用；选择返回时返回 3
+proxy_auth_menu() {
+    local domain=$1 option
+    proxy_auth_read "$domain"
+    proxy_auth_editable "$domain" || return 1
+    if [ "$PROXY_AUTH_STATE" = set ]; then
+        ui_item 1 '换一个密码'
+        ui_item 2 '取消密码'
+        ui_item 0 '返回'
+        printf '\n'
+        ui_read option '请选择：' || return 3
+        case "$(proxy_trim "$option")" in
+            1) proxy_auth_set "$domain" "$PROXY_AUTH_USER" ;;
+            2) proxy_auth_off "$domain" ;;
+            0|q|Q|'') return 3 ;;
+            *) ui_warn "没有选项 $option，请输入菜单里的编号。"; return 1 ;;
+        esac
+        return $?
+    fi
+    ui_sub '打开这个网站时，要先输入用户名和密码。'
+    ui_sub '手机 App 或 API 直接访问的网站不适合用，它们可能会连不上。'
+    proxy_auth_set "$domain"
+}
+
+#--------------------------------------------
 # 单个站点：摘要（ecaddy info 与站点页共用）和管理页，只用于脚本登记的反代
 #--------------------------------------------
-# proxy_site_summary <域名>：后端、证书、复制各一行；证书没下来时附上原因
+# proxy_site_summary <域名>：后端、证书、复制、密码各一行；证书没下来时附上原因
 proxy_site_summary() {
     local domain=$1 name=${1,,} upstream root cert rc times expires starts copy
     name=${name%.}
@@ -1157,27 +1395,32 @@ proxy_site_summary() {
         *) copy='暂时读不到复制设置' ;;
     esac
     printf '  '; ui_paint 90 '复制'; printf '  %s\n' "$copy"
+    proxy_auth_read "$name"
+    printf '  '; ui_paint 90 '密码'; printf '  %s\n' "$(proxy_auth_describe)"
 }
 
 # proxy_site_menu <域名>：站点管理页；删除成功或返回时结束
 proxy_site_menu() {
-    local domain=$1 option
+    local domain=$1 option label
     while proxy_registry_upstream "$domain" >/dev/null; do
         ui_page "$domain"
         proxy_site_summary "$domain"
         printf '\n'
         ui_item 1 '更换后端'
-        ui_item 2 '查看日志'
+        proxy_auth_read "$domain"; label=$(proxy_auth_describe)
+        ui_item 2 '访问密码' "${label%，用户名 *}"
         ui_item 3 '证书设置' '续签 / 复制'
-        ui_item 4 '删除站点'
+        ui_item 4 '查看日志'
+        ui_item 5 '删除站点'
         ui_item 0 '返回'
         printf '\n'
         ui_read option '请选择：' || return 0
         case "$(proxy_trim "$option")" in
             1) ui_page '更换后端'; proxy_edit_domain "$domain" ;;
-            2) ui_page '查看日志'; certificate_show_logs "$domain" ;;
+            2) ui_page '访问密码'; proxy_auth_menu "$domain"; [ "$?" != 3 ] || continue ;;
             3) proxy_site_certificate_menu "$domain" || continue ;;
-            4) ui_page '删除站点'; delete_reverse_proxy "$domain" ;;
+            4) ui_page '查看日志'; certificate_show_logs "$domain" ;;
+            5) ui_page '删除站点'; delete_reverse_proxy "$domain" ;;
             0|q|Q) return 0 ;;
             '') continue ;;
             *) ui_warn "没有选项 $option，请输入菜单里的编号。" ;;
@@ -3303,7 +3546,8 @@ certificate_policy_candidate() {
             !inside {print}
             END {if (inside) exit 9}
         ' "$output.site" > "$output.clean" || { certificate_error '脚本管理的 TLS 标记不完整，未覆盖。'; return 1; }
-        if grep -Eq '^[[:space:]]*(tls|import)[[:space:]]' "$output.clean"; then
+        # basic_auth 里的“用户名 哈希”不是指令，用户名可能正好叫 tls
+        if grep -Ev '^[[:space:]]*[A-Za-z0-9._-]+[[:space:]]+\$2[aby]\$' "$output.clean" | grep -Eq '^[[:space:]]*(tls|import)[[:space:]]'; then
             certificate_error '此站点已有手工 TLS 或 import 设置；为保留你的配置，请先在手动编辑中处理，未自动覆盖。'; return 1
         fi
         head -c "$start" -- "$input" > "$output" || return 1
@@ -4539,6 +4783,16 @@ EOF
 查看一个反代的后端、证书和复制状态。
 EOF
         ;;
+    auth)
+        cat <<'EOF'
+用法：ecaddy auth <你的域名> [--user <用户名>] [--off]
+给网站加访问密码：打开时要先输入用户名和密码。
+  --user <用户名>   直接指定用户名
+  --off             取消访问密码
+脚本里使用时，从标准输入读一行作为密码，并且必须写 --user：
+  ecaddy auth app.example.com --user me < 密码文件
+EOF
+        ;;
     status)
         cat <<'EOF'
 用法：ecaddy status
@@ -4604,6 +4858,7 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   rm <你的域名>                  删除反代（可选保留或删除证书）
   ls                             列出所有反代及后端状态
   info <你的域名>                查看一个反代的后端、证书和复制状态
+  auth <你的域名>                给网站加访问密码，或用 --off 取消
 
   <你的域名>  访问者在浏览器里输入的地址（已解析到本机），不带 http:// 和端口
   <后端>      被反代的服务：3000（本机端口）、192.168.1.10:8080、https://example.org
@@ -4753,6 +5008,38 @@ ecaddy_cli() {
             domain=$(ecaddy_domain_arg info "${args[0]}") || return $?
             proxy_registry_upstream "$domain" >/dev/null || { certificate_error "没有找到这个反代：$domain"; return 1; }
             proxy_site_summary "$domain" ;;
+        auth)
+            local user='' off=no
+            domain=$(ecaddy_domain_arg auth "${args[0]:-}") || return $?
+            set -- "${args[@]:1}"
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --user) user=${2:-}; [ -n "$user" ] || { ecaddy_usage_error auth '--user 后面要跟用户名。'; return 2; }; shift ;;
+                    --user=*) user=${1#--user=}; [ -n "$user" ] || { ecaddy_usage_error auth '--user 后面要跟用户名。'; return 2; } ;;
+                    --off) off=yes ;;
+                    *) ecaddy_usage_error auth "未知参数：$1"; return 2 ;;
+                esac
+                shift
+            done
+            [ "$off" = no ] || [ -z "$user" ] || { ecaddy_usage_error auth '--user 和 --off 不能一起用。'; return 2; }
+            if [ "$off" = no ] && ! ui_interactive; then
+                [ -n "$user" ] || { ecaddy_usage_error auth '不在终端里运行时，必须写 --user。'; return 2; }
+                # 标准输入是终端而输出不是：提示看不见，直接读又会把密码显示出来
+                [ ! -t 0 ] || { ecaddy_usage_error auth '请在终端里直接运行，或从标准输入传入密码。'; return 2; }
+            fi
+            ecaddy_need_caddy || return 1
+            proxy_registry_upstream "$domain" >/dev/null || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            if [ "$off" = yes ]; then proxy_auth_off "$domain"
+            elif [ -n "$user" ]; then
+                if arg=$(proxy_auth_user_problem "$user"); then certificate_error "$arg"; return 1; fi
+                proxy_auth_read "$domain"
+                proxy_auth_editable "$domain" || return 1
+                proxy_auth_set "$domain" "$user"
+            else
+                proxy_auth_menu "$domain"; rc=$?
+                [ "$rc" != 3 ] || rc=0
+                return "$rc"
+            fi ;;
         cert)
             local sub=${args[0]:-}
             args=("${args[@]:1}")
@@ -4848,7 +5135,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info auth cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
