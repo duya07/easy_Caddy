@@ -195,7 +195,43 @@ Bash、Caddy 校验、OpenSSL、tar、文件权限和终端（Python pty）是�
 
 卸载用例的 `apt-get` 是桩，不代表真实软件包的 purge 已验证。
 
-### 旧测试的调整
+## 访问密码、撤销、备份恢复与体检验收（ux_batch2.py）
+
+```bash
+python3 tests/ux_batch2.py \
+  --caddy-bin /usr/bin/caddy \
+  --evidence-dir /tmp/PRIVATE/ux-batch2
+```
+
+要求和参数同 `ux_batch1.py`，并沿用它的夹具。系统里需要有 `nobody` 用户和 `nogroup` 组，用来核对属主。
+
+| 用例前缀 | 内容 |
+| --- | --- |
+| `i1` / `i2` | 登记和 Caddyfile 对不上时的改与删；窄屏列表 |
+| `e1`–`e3` | 访问密码：标记段、只换后端那一处、输入规则、Ctrl-C 后恢复回显、密码不泄漏；用真实 Caddy 起站核对 401/200，后端收不到密码 |
+| `h` | 每种改动撤销后逐字节还原；之后又有变化、记录损坏、并发时不撤 |
+| `g` | 备份与恢复：损坏或被改过的包逐项拒绝；每一步失败、信号中断都退回原样；锁的次序；卸载后恢复 |
+| `f` | 体检每一行的三种结果；每次运行都核对没有任何文件变化、没有写命令 |
+| `help` | 新命令的帮助、退出码、拼写建议 |
+
+`g-uninstall-then-restore` 的 `apt-get` 是桩；体检的 `ss`、`getent`、`systemctl` 也是桩。
+
+### 不要写到夹具之外
+
+产品每多一个固定路径，都要确认各套件把它换到了夹具目录里。`regression.py` 以生产模式运行，靠替换文本隔离；撤销记录刚加进来时，`/etc/easy-caddy` 不在它的替换列表里，测试就写进了真实的 `/etc`。现在的隔离方式：
+
+| 产品路径 | 隔离方式 |
+| --- | --- |
+| `/etc/caddy`、`/root/caddy_reverse_proxies.txt` | `CADDYFILE`、`PROXY_CONFIG_FILE`；`regression.py` 替换文本 |
+| `/etc/easy-caddy`（含 `certificates`、`undo`） | `EASY_CADDY_CONFIG_DIR`、`CERT_STATE_DIR`、`EASY_CADDY_UNDO_DIR`（默认跟随 `CERT_STATE_DIR` 的上级目录）；`regression.py` 替换文本 |
+| `/root/easy-caddy-backup-*`、`/root/.easy-caddy-backup.*`、`/root/.easy-caddy-restore.*` | `BACKUP_OUTPUT_DIR` |
+| `/usr/local/lib/easy-caddy`、`/etc/systemd/system/easy-caddy-*` | `CERT_WORKER_INSTALL_DIR`、`CERT_SYSTEMD_UNIT_DIR`、`LOG_SYSTEMD_UNIT_DIR` |
+
+以 root 跑测试时，建议再把 `/etc`、`/usr`、`/root`、`/var`、`/home` 挂成只读（`unshare -m` 后 `mount -o remount,bind,ro`）。这时出现 “Read-only file system” 就是越界，要去查，不能放宽。
+
+## 旧测试的调整
+
+第一批改动（`ux_batch1.py`）：
 
 | 位置 | 改动 | 原因 |
 | --- | --- | --- |
@@ -205,3 +241,12 @@ Bash、Caddy 校验、OpenSSL、tar、文件权限和终端（Python pty）是�
 | 同上：`existing-no` | 输入改为回车；断言由“登记被取消”改为“登记保持不变” | 添加反代不再取消已有的复制登记 |
 | `regression.py` 三处删除 | 输入 `1`、`y` 改为 `1`、`1` | 删除改为二选一，`y` 现在算取消 |
 | `operations.py` 的 `tty_pages` | 等待“输入编号管理，回车返回：” | 查看反代的列表在终端里多了一行提示 |
+
+第二批改动（`ux_batch2.py`）：
+
+| 位置 | 改动 | 原因 |
+| --- | --- | --- |
+| `ux_batch1.py` 的站点页用例 | 看日志 `2` 改为 `4`，删除站点 `4` 改为 `5`；菜单文字同步 | 站点页多了“访问密码” |
+| `ux_batch1.py` 的站点页和 `ecaddy info` | 摘要多一行“密码  未设置” | 摘要新增访问密码 |
+| `ux_batch1.py` 的夹具 | 多传 `EASY_CADDY_UNDO_DIR` | 撤销记录留在夹具里 |
+| `regression.py` | 替换列表多一项 `/etc/easy-caddy` | 见上文；断言没有改 |
