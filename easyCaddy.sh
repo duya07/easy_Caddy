@@ -74,7 +74,7 @@ function install_caddy() (
     work=$(mktemp -d) || { install_caddy_failed '无法创建临时目录'; return 1; }
     trap 'rm -rf -- "$work"' EXIT
     sudo apt-get update || { install_caddy_failed '更新软件包索引'; return 1; }
-    sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl jq openssl util-linux ||
+    sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg curl jq openssl util-linux ||
         { install_caddy_failed '安装所需工具'; return 1; }
 
     # 官方 GPG key

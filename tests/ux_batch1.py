@@ -347,6 +347,7 @@ def install_success(c):
         (c.root / 'bin/caddy').unlink()
         p = c.call('install_caddy')
         check(p.returncode == 0 and 'Caddy 安装成功' in p.stdout, p)
+        check(any(x.startswith('apt-get install') and ' gnupg ' in x + ' ' for x in order(c)), 'gpg dependency', order(c))
         check(keyring.read_text() == 'NEW KEY' and listing.read_text() == 'deb NEW LIST', 'installed files')
         check(keyring.stat().st_mode & 0o777 == 0o644 and listing.stat().st_mode & 0o777 == 0o644, 'readable by apt')
     check(not (c.root / 'asked.trace').exists(), 'gpg must never ask')
@@ -410,7 +411,7 @@ def installed_state(c):
     (c.root / 'export/alpha.test/fullchain.pem').write_text('exported')
     (c.root / 'keyring.gpg').write_text('key')
     (c.root / 'caddy.list').write_text('list')
-    for unit in ['caddy', 'easy-caddy-cert-sync.timer']:
+    for unit in ['caddy', 'easy-caddy-cert-sync.timer', 'easy-caddy-logrotate.timer']:
         (c.root / ('active-' + unit)).write_text('')
 
 
@@ -462,6 +463,8 @@ def backup_contents(c):
                 'config/sites with space/hand.caddy', 'config/easy-caddy-fixed/alpha.test/.pair.abc123/alpha.test.key',
                 'state/export-directory', 'state/export-domains', 'state/sync.log', 'state/automation/alpha.test']}
     check(set(files) == expected | {'MANIFEST'}, sorted(set(files) ^ (expected | {'MANIFEST'})))
+    for name in expected:
+        check(files[name] == (Path('/') / name).read_bytes(), 'backup differs from the original', name)
     # Extracting must not touch the mode of shared parents such as /etc.
     check(base not in members and base + '/config' in members, 'parent directories')
     lines = files['MANIFEST'].decode().splitlines()
