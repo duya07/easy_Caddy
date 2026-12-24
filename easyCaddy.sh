@@ -19,6 +19,11 @@ if [ "${EASY_CADDY_TEST_MODE:-0}" = 1 ]; then
     DEPENDENCY_STATE_DIR=${DEPENDENCY_STATE_DIR:-/var/lib/easy-caddy/dependencies}
     LOG_MANAGER_STATE_DIR=${LOG_MANAGER_STATE_DIR:-/var/lib/easy-caddy/logs}
     LOG_SYSTEMD_UNIT_DIR=${LOG_SYSTEMD_UNIT_DIR:-/etc/systemd/system}
+    # 默认跟随 CERT_STATE_DIR，避免卸载测试清理到隔离目录之外
+    EASY_CADDY_CONFIG_DIR=${EASY_CADDY_CONFIG_DIR:-$CERT_STATE_DIR}
+    CADDY_APT_KEYRING=${CADDY_APT_KEYRING:-/usr/share/keyrings/caddy-stable-archive-keyring.gpg}
+    CADDY_APT_LIST=${CADDY_APT_LIST:-/etc/apt/sources.list.d/caddy-stable.list}
+    BACKUP_OUTPUT_DIR=${BACKUP_OUTPUT_DIR:-/root}
     # 测试模式默认不安装命令；需要时显式传入 ECADDY_BIN。
     ECADDY_BIN=${ECADDY_BIN:-}
 else
@@ -30,6 +35,10 @@ else
     DEPENDENCY_STATE_DIR=/var/lib/easy-caddy/dependencies
     LOG_MANAGER_STATE_DIR=/var/lib/easy-caddy/logs
     LOG_SYSTEMD_UNIT_DIR=/etc/systemd/system
+    EASY_CADDY_CONFIG_DIR=/etc/easy-caddy
+    CADDY_APT_KEYRING=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    CADDY_APT_LIST=/etc/apt/sources.list.d/caddy-stable.list
+    BACKUP_OUTPUT_DIR=/root
     ECADDY_BIN=/usr/local/bin/ecaddy
     unset CERT_STORAGE_DIR_OVERRIDE CADDY_SERVICE_HOME_OVERRIDE CADDY_SERVICE_XDG_DATA_HOME_OVERRIDE
 fi
@@ -50,31 +59,39 @@ function check_caddy_installed() {
 #--------------------------------------------
 # 安装 Caddy（官方仓库）
 #--------------------------------------------
-function install_caddy() {
+# 密钥和源列表先下载到临时目录，完整成功后才安装到位；任何一步失败都停下并返回 1。
+function install_caddy() (
+    local work
+    install_caddy_failed() {
+        ui_warn "安装没有完成：$1。"
+        ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
+        return 1
+    }
     echo "开始安装 Caddy..."
-    # 安装依赖
-    sudo apt-get update
-    sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl jq openssl util-linux
+    work=$(mktemp -d) || { install_caddy_failed '无法创建临时目录'; return 1; }
+    trap 'rm -rf -- "$work"' EXIT
+    sudo apt-get update || { install_caddy_failed '更新软件包索引'; return 1; }
+    sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl jq openssl util-linux ||
+        { install_caddy_failed '安装所需工具'; return 1; }
 
-    # 添加官方 GPG key
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-        | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    # 官方 GPG key
+    curl -1sSLf -o "$work/key.asc" 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' && [ -s "$work/key.asc" ] ||
+        { install_caddy_failed '下载 Caddy 软件源密钥'; return 1; }
+    gpg --batch --yes --dearmor -o "$work/key.gpg" "$work/key.asc" </dev/null && [ -s "$work/key.gpg" ] ||
+        { install_caddy_failed '转换 Caddy 软件源密钥'; return 1; }
+    # 官方源
+    curl -1sSLf -o "$work/caddy.list" 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' && [ -s "$work/caddy.list" ] ||
+        { install_caddy_failed '下载 Caddy 软件源列表'; return 1; }
+    sudo install -D -m 644 -- "$work/key.gpg" "$CADDY_APT_KEYRING" ||
+        { install_caddy_failed '保存 Caddy 软件源密钥'; return 1; }
+    sudo install -D -m 644 -- "$work/caddy.list" "$CADDY_APT_LIST" ||
+        { install_caddy_failed '保存 Caddy 软件源列表'; return 1; }
 
-    # 添加官方源
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-        | sudo tee /etc/apt/sources.list.d/caddy-stable.list
-
-    # 更新并安装 Caddy
-    sudo apt-get update
-    sudo apt-get install -y caddy
-
-    if check_caddy_installed; then
-        echo "Caddy 安装成功！"
-    else
-        echo "Caddy 安装失败，请检查日志。"
-        exit 1
-    fi
-}
+    sudo apt-get update || { install_caddy_failed '更新 Caddy 软件源索引'; return 1; }
+    sudo apt-get install -y caddy || { install_caddy_failed '安装 caddy 软件包'; return 1; }
+    check_caddy_installed || { install_caddy_failed '安装后找不到 caddy 命令'; return 1; }
+    echo "Caddy 安装成功！"
+)
 
 #--------------------------------------------
 # 检查指定端口服务是否在运行
@@ -1185,30 +1202,98 @@ function restart_caddy() {
 }
 
 #--------------------------------------------
-# 卸载 Caddy（删除配置与登记；Caddy 证书目录不主动删除）
+# backup_create <输出文件>：把配置打包成 0600 的 tar.gz
+#   内容：Caddy 配置目录、脚本设置目录、反代登记（相对 / 的路径）和 MANIFEST；
+#   不含 Caddy 的证书存储、锁文件和临时文件。读通后才改名到位，失败不留半成品。
+#--------------------------------------------
+backup_create() (
+    umask 077
+    set -o pipefail
+    local output directory stage='' archive='' path
+    [ "$EUID" = 0 ] || { certificate_error '备份需要 root。'; return 1; }
+    output=$(certificate_absolute_path "${1:-}") || return 1
+    [ ! -e "$output" ] || { certificate_error "备份文件已经存在：$output"; return 1; }
+    directory=$(dirname -- "$output")
+    certificate_controlled_path "$directory" || return 1
+    trap '[ -z "$stage" ] || rm -rf -- "$stage"; [ -z "$archive" ] || rm -f -- "$archive"' EXIT
+    stage=$(mktemp -d "$directory/.easy-caddy-backup.XXXXXX") &&
+        archive=$(mktemp "$directory/.easy-caddy-backup.XXXXXX") && mkdir -- "$stage/files" || return 1
+    # 尽量避开正在进行的配置事务
+    [ ! -d "$CADDY_CONFIG_DIR" ] || caddy_config_lock 2>/dev/null || :
+    cd / || return 1
+    for path in "$CADDY_CONFIG_DIR" "$EASY_CADDY_CONFIG_DIR" "$PROXY_CONFIG_FILE"; do
+        [ ! -L "$path" ] || { certificate_error "符号链接不能备份：$path"; return 1; }
+        [ -e "$path" ] || continue
+        find "${path#/}" \( -name '*.easy-caddy.lock' -o -name sync.lock -o -name automation.lock \
+            -o -name '.easy-caddy-*' -o -name 'Caddyfile.candidate.*' -o -name 'Caddyfile.restore.*' \
+            -o -name '.directory.*' -o -name '.domains.*' -o -name '.rule.*' -o -name '.candidate.*' \) -prune \
+            -o \( -type f -o -type d -o -type l \) -print0 || return 1
+    done | LC_ALL=C sort -zu > "$stage/list" || return 1
+    # 先复制一份再计算校验值，清单与包内容必然一致
+    tar --null --no-recursion -T "$stage/list" -cf - | tar -C "$stage/files" -xpf - || return 1
+    cd -- "$stage/files" || return 1
+    {
+        printf 'format=1\nscript_version=%s\ncreated_utc=%s\n' "$SCRIPT_VERSION" "$(date -u +%FT%TZ)"
+        find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+    } > "$stage/MANIFEST" && mv -- "$stage/MANIFEST" MANIFEST || return 1
+    { printf 'MANIFEST\0'; cat -- "$stage/list"; } > "$stage/entries" || return 1
+    tar --numeric-owner --null --no-recursion -T "$stage/entries" -czf "$archive" || return 1
+    tar -tzf "$archive" >/dev/null || return 1
+    mv -T -- "$archive" "$output" || return 1
+    archive=''
+)
+
+#--------------------------------------------
+# 卸载 Caddy：先备份，再停后台任务、purge，最后清理脚本自己的登记与设置
+#   保留依赖账本、worker 目录里的脚本备份、ecaddy 命令和已复制出去的证书
 #--------------------------------------------
 function remove_caddy() {
-    local confirm unit
+    local confirm unit backup timer failed=0 caddy_active=no
+    local -a stopped=()
+    backup=$BACKUP_OUTPUT_DIR/easy-caddy-backup-$(date +%Y%m%d-%H%M%S).tar.gz
     ui_warn '将要执行：'
-    ui_sub '· 停止并卸载 Caddy 软件包，移除 Caddy 官方 APT 源'
-    ui_sub "· 删除 $CADDYFILE 及其 .bak 备份、反代登记 $PROXY_CONFIG_FILE"
-    ui_sub '· 停用脚本的证书后台任务（easy-caddy-cert-sync）'
-    ui_sub '保留：ecaddy 命令（可用来重新安装）、证书复制出去的副本'
+    ui_sub '· 卸载 Caddy，所有站点立即停止访问'
+    ui_sub "· 删除 $CADDY_CONFIG_DIR（含手写配置和历史备份）"
+    ui_sub '· 删除 Caddy 申请的全部证书；重装并重新添加站点后才会重新申请'
+    ui_sub '· 删除反代登记、续签和复制设置、脚本的两个后台任务'
+    ui_sub "会先备份配置（不含证书）到 $backup"
+    ui_sub '保留：ecaddy 命令、已经复制出去的证书'
     ui_read confirm '确认卸载请输入 yes：' || { ui_warn '输入结束，已取消。'; return 1; }
     if [ "$confirm" != yes ]; then ui_sub '已取消。'; return 0; fi
-    sudo systemctl stop caddy
-    sudo apt-get remove --purge -y caddy
-    sudo rm -f /etc/apt/sources.list.d/caddy-stable.list
-    sudo apt-get update
-    sudo rm -f -- "$CADDYFILE" "$BACKUP_CADDYFILE" "$PROXY_CONFIG_FILE"
-    if [ -e "$CERT_SYSTEMD_UNIT_DIR/easy-caddy-cert-sync.timer" ]; then
-        sudo systemctl disable --now easy-caddy-cert-sync.timer >/dev/null 2>&1
-        for unit in easy-caddy-cert-sync.timer easy-caddy-cert-sync.service; do
-            sudo rm -f -- "$CERT_SYSTEMD_UNIT_DIR/$unit"
-        done
-        sudo systemctl daemon-reload >/dev/null 2>&1
+    if ! backup_create "$backup"; then
+        ui_warn '备份没有成功，已停止卸载，什么都没有删除。'
+        return 1
     fi
-    echo "Caddy 已卸载，配置与登记已删除。"
+    # 不先停 caddy：软件包的 prerm 会停，先停只会让 apt 失败时站点白白中断
+    ! systemctl is-active --quiet caddy 2>/dev/null || caddy_active=yes
+    for timer in easy-caddy-cert-sync easy-caddy-logrotate; do
+        ! systemctl is-active --quiet "$timer.timer" 2>/dev/null || stopped+=("$timer.timer")
+        sudo systemctl stop "$timer.timer" "$timer.service" >/dev/null 2>&1
+    done
+    # 软件包早已不在时（例如旧版卸载过）只清理残留
+    if check_caddy_installed || dpkg-query -W caddy >/dev/null 2>&1; then
+        if ! sudo apt-get remove --purge -y caddy; then
+            for timer in "${stopped[@]}"; do sudo systemctl start "$timer" >/dev/null 2>&1; done
+            if [ "$caddy_active" = yes ] && check_caddy_installed && ! systemctl is-active --quiet caddy 2>/dev/null; then
+                sudo systemctl start caddy >/dev/null 2>&1
+            fi
+            ui_warn "卸载没有完成，配置和登记都还在。备份：$backup"
+            return 1
+        fi
+    fi
+    for unit in easy-caddy-cert-sync easy-caddy-logrotate; do
+        sudo systemctl disable --now "$unit.timer" >/dev/null 2>&1
+    done
+    sudo rm -f -- "$CERT_SYSTEMD_UNIT_DIR"/easy-caddy-cert-sync.{timer,service} \
+        "$LOG_SYSTEMD_UNIT_DIR"/easy-caddy-logrotate.{timer,service} \
+        "$PROXY_CONFIG_FILE" "$CERT_WORKER_INSTALL_DIR/easyCaddy.sh" "$CADDY_APT_LIST" "$CADDY_APT_KEYRING" || failed=1
+    sudo rm -rf -- "${CADDY_CONFIG_DIR:?}" "${EASY_CADDY_CONFIG_DIR:?}" "${LOG_MANAGER_STATE_DIR:?}" || failed=1
+    sudo systemctl daemon-reload >/dev/null 2>&1
+    sudo apt-get update || ui_warn '软件包索引没有刷新，不影响卸载结果。'
+    [ "$failed" = 0 ] || ui_warn '有些文件没能删除，请按上面的提示检查。'
+    ui_ok "Caddy 已卸载。配置备份：$backup"
+    ui_sub '备份里可能有密码或私钥，不要发给别人。'
+    return "$failed"
 }
 
 #--------------------------------------------
