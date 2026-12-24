@@ -150,8 +150,8 @@ class Fixture:
         file=self.root/'package-trace.jsonl'
         return [json.loads(x) for x in file.read_text().splitlines()] if file.exists() else []
     def call(self, command, data='', expected=None):
-        return self.run(['/usr/bin/bash','-c','source "$1"; '+command,'_',str(script)],data,expected)
-    def main(self, data): return self.run(['/usr/bin/bash',str(script)],data)
+        return self.run(['/bin/bash','-c','source "$1"; '+command,'_',str(script)],data,expected)
+    def main(self, data): return self.run(['/bin/bash',str(script)],data)
     def run(self, argv, data='', expected=None):
         self.steps+=1
         p=subprocess.run(argv,input=data,text=True,capture_output=True,env=self.env,timeout=30)
@@ -292,7 +292,7 @@ def rotation_cancel():
 def tty_pages():
     c=Fixture('tty-pages',populated=True)
     master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',48,40,0,0))
-    proc=subprocess.Popen(['/usr/bin/bash',str(script)],stdin=slave,stdout=slave,stderr=slave,env=c.env,start_new_session=True)
+    proc=subprocess.Popen(['/bin/bash',str(script)],stdin=slave,stdout=slave,stderr=slave,env=c.env,start_new_session=True)
     os.close(slave);chunks=[];buffer=b''
     steps=[('请输入选项: ',b'6\n'),('按回车返回',b'\n'),('请输入选项: ',b'2\n'),('输入编号管理，回车返回：',b'\n'),
            ('请输入选项: ',b'5\n'),('请选择 > ',b'6\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
@@ -325,7 +325,7 @@ def tty_pages():
 p=argparse.ArgumentParser();p.add_argument('--script',required=True);p.add_argument('--evidence-dir',required=True)
 p.add_argument('--logrotate-bin',required=True);p.add_argument('--only',default='')
 a=p.parse_args();script=Path(a.script).resolve();logrotate=Path(a.logrotate_bin).resolve();out=Path(a.evidence_dir).resolve()
-assert out.is_relative_to(Path('/tmp')) and script.is_relative_to(Path('/tmp'))
+assert Path('/tmp') in out.parents and Path('/tmp') in script.parents
 out.mkdir(mode=0o700,parents=True,exist_ok=False)
 results=[]
 cases=[menu,install_ownership,install_cancel,partial_install,uninstall_cancel,uninstall_all,cascade_refused,

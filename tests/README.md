@@ -23,7 +23,7 @@ python3 tests/regression.py --component all \
 
 ## 证书导出与事务式编辑验收
 
-新增 `certificates_editor.py` 是独立验收套件，旧 `regression.py` 保持原样。需要 Linux、Python 3.9+、Bash、OpenSSL、jq、flock 和 Caddy；所有者拒绝案例需要 root（仅在隔离 `/tmp` 中改变 fixture 所有者）。套件不安装软件。Python 仅用于开发测试，部署的 shell 脚本仍无 Python 依赖。
+新增 `certificates_editor.py` 是独立验收套件，旧 `regression.py` 保持原样。需要 Linux、Python 3.8+、Bash、OpenSSL、jq、flock 和 Caddy；所有者拒绝案例需要 root（仅在隔离 `/tmp` 中改变 fixture 所有者）。套件不安装软件。Python 仅用于开发测试，部署的 shell 脚本仍无 Python 依赖。
 
 在仓库根目录执行：
 

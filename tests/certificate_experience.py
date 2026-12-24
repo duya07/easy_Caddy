@@ -269,7 +269,7 @@ def main():
         rule=root/'state/automation/alpha.test'
         rule.write_text('on 20 waiting\n')
         wrapper=root/'bin/mv'
-        wrapper.write_text('#!/bin/bash\ncase "${@: -1}" in "$CERT_STATE_DIR"/automation/alpha.test) exit 77;; esac\nexec /usr/bin/mv "$@"\n')
+        wrapper.write_text('#!/bin/bash\ncase "${@: -1}" in "$CERT_STATE_DIR"/automation/alpha.test) exit 77;; esac\nexec '+shutil.which('mv',path='/usr/bin:/bin')+' "$@"\n')
         wrapper.chmod(0o700)
         p=run(root,env,'certificate_automation_set alpha.test on 20',expected=None)
         assert p.returncode!=0 and (root/'config/Caddyfile').read_bytes()==original

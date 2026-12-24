@@ -144,7 +144,7 @@ if tool == 'caddy':
     if '--config' in args:
         config = pathlib.Path(args[args.index('--config') + 1])
         # '-' is standard input, not a file.
-        if str(config) != '-' and not config.is_relative_to(root):
+        if str(config) != '-' and root not in config.parents:
             fail('Caddy config is outside isolated case')
     if args and args[0] == 'adapt' and os.environ.get('TEST_ADAPT_JSON'):
         log('simulated-adapt', fixture=os.environ['TEST_ADAPT_JSON'])
@@ -217,7 +217,7 @@ if fault == 'export-stage-key' and tool in ('cp', 'install'):
 if tool == 'mktemp':
     # mktemp honours TMPDIR (already isolated); explicit templates are checked.
     for arg in args:
-        if arg.startswith('/') and not pathlib.Path(arg).is_relative_to(root):
+        if arg.startswith('/') and root not in pathlib.Path(arg).parents:
             fail('mktemp outside isolated case')
 sys.exit(subprocess.call([real] + args, close_fds=False))
 '''
@@ -572,7 +572,7 @@ class Case:
         if xdg is not None:
             env['XDG_DATA_HOME'] = str(xdg)
         env.update(extra or {})
-        child = subprocess.Popen(['/usr/bin/sleep', '1200'], env=env, cwd=self.root,
+        child = subprocess.Popen([shutil.which('sleep', path='/usr/bin:/bin'), '1200'], env=env, cwd=self.root,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes.append(child)
         self.env['TEST_SERVICE_PID'] = str(child.pid)
@@ -1420,7 +1420,7 @@ def main():
     if sys.platform != 'linux':
         parser.error('Linux is required; Windows/MINGW permission emulation is not accepted')
     evidence = Path(args.evidence_dir).resolve()
-    if not evidence.is_relative_to(Path('/tmp')):
+    if Path('/tmp') not in evidence.parents:
         parser.error('--evidence-dir must be under /tmp (no production writes)')
     evidence.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix='verifier-', dir=evidence))
