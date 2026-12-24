@@ -543,7 +543,7 @@ def redirect_targets(c):
     inject = 'https://new.example.com\n}\nevil.test {\n    respond "x"'
     for url, reason in [('new.example.com', BAD_START), ('ftp://new.example.com', BAD_START), ('https://', BAD_START), ('https://:443', BAD_START), ('', BAD_START), ('/path', BAD_START),
                         *[('https://new.example.com/' + x + 'z', BAD_CHARACTER) for x in ['}', '{', '{env.HOME}', '"', '\\', '`', '\x01', *SPACES]], (inject, BAD_CHARACTER),
-                        *[(x, '不能跳转到自己。') for x in ['https://alpha.test', 'http://ALPHA.test/x', 'https://alpha.test.:8443', 'https://me@alpha.test/']]]:
+                        *[(x, '不能跳转到自己。') for x in ['https://alpha.test', 'http://ALPHA.test/x', 'https://alpha.test.:443/x', 'http://alpha.test:80', 'https://me@alpha.test/']]]:
         p = c.cli('redirect', 'alpha.test', url)
         check(p.returncode == 1 and p.stdout == '  ! ' + reason + '\n', repr(url), p)
         unchanged(c, before, url)
@@ -856,7 +856,7 @@ def site_restore(c):
     saved = c.config.read_bytes()
     c.config.write_text('x.test {\n    respond "x"\n}\n')
     p = restore(c, output)
-    check(p.returncode == 0 and '  反代：1 个\n  静态网站和跳转：2 个\n  不含网站文件，请自己备份目录。\n' in p.stdout and '  ✓ 已恢复 1 个反代。\n  静态网站和跳转：2 个\n' in p.stdout and c.config.read_bytes() == saved, p)
+    check(p.returncode == 0 and '  反代：1 个\n  静态网站和跳转：2 个\n  不含网站文件，请自己备份目录。\n' in p.stdout and '  ✓ 已恢复 1 个反代、2 个静态网站和跳转。\n' in p.stdout and c.config.read_bytes() == saved, p)
     # Only a missing certificate of a static site is left to report.
     for name in ['proxy.test', 'old.test']:
         c.certificate(name)
@@ -1047,7 +1047,7 @@ def adopt_command(c):
 def adopt_menus(c):
     handwritten(c, ONE)
     c.config.write_text(c.config.read_text() + 'two.test {\n' + ONE + ONE + '}\n')
-    ask, plain, pick, back = '输入编号管理，输入 m 接管手写站点，回车返回：', '输入编号管理，回车返回：', '输入编号接管，回车返回：', '按回车返回'
+    ask, plain, pick, back = '编号管理，m 接管手写站点，回车返回：', '输入编号管理，回车返回：', '输入编号接管，回车返回：', '按回车返回'
     code, text = c.terminal_call('UI_MENU=1; proxy_browse_menu', [(ask, 'M\n'), (pick, '2\n'), (back, '\n'), (pick, '1\n'), ('回车=接管]：', '\n'), (back, '\n'), (back, '\n'), (ask, '2\n'), ('请选择：', '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
     check(code == 0 and '请输入 1-1 之间的编号。' in text and '✓ 已接管：alpha.test\n  改错了可以撤销：ecaddy undo\n' in text and '1  更换后端' in text, text)
     check('没有可以接管的手写站点。\n\n  不能接管（1 个）' in text, text)
@@ -1060,6 +1060,62 @@ def adopt_menus(c):
     code, text = c.terminal_call('ui_measure; proxy_browse_menu', [(ask, '1\n'), (ask, 'm\n'), (pick, '\n'), (ask, '\n')], size=(60, 44))
     check(code == 0 and '请输入 m，或直接回车返回。' in text and '可以接管（1 个）' in text, text)
     check(all(columns(x) <= 44 for x in text.split('接管手写站点\n  ──')[1].split('› ' + pick)[0].split('\n')), text)
+
+
+def adopt_prompt(c):
+    # The prompt fits a phone, and an import alone does not offer to take anything over.
+    ask, plain = '编号管理，m 接管手写站点，回车返回：', '输入编号管理，回车返回：'
+    handwritten(c, ONE)
+    code, text = c.terminal_call('ui_measure; proxy_browse_menu', [(ask, '\n')], size=(60, 44))
+    check(code == 0 and columns('  › ' + ask) <= 44 and 'Caddyfile 里手写的反代\n' in text and '不会改动' not in text, text)
+    (c.config.parent / 'part.caddy').write_text('respond "x"\n')
+    handwritten(c, '    import part.caddy\n')
+    code, text = c.terminal_call('proxy_browse_menu', [(plain, '\n')], size=(60, 100))
+    check(code == 0 and ' m ' not in text, text)
+    p = c.cli('adopt')
+    check(p.returncode == 0 and '里面用了 import' in p.stdout, p)
+
+
+def other_port(c):
+    # Another port on the same name is another service, not a loop.
+    p = c.cli('redirect', 'alpha.test', 'https://alpha.test:8443')
+    check(p.returncode == 0 and 'redir https://alpha.test:8443{uri}' in c.config.read_text(), p)
+
+
+def emptied_section(c):
+    # A section whose content was deleted or padded by hand counts as changed by hand.
+    head = c.config.read_text()
+    (c.root / 'srv/new').mkdir(parents=True)
+    for kind, body in [('static', ''), ('redirect', ''), ('static', '\n'), ('redirect', '    redir https://new.test{uri}\n\n'), ('redirect', '    redir {uri}\n')]:
+        c.config.write_text(head + f'alpha.test {{\n    # easy-caddy-site-begin alpha.test {kind}\n{body}    # easy-caddy-site-end alpha.test\n}}\n')
+        before = exact(c)
+        p = c.call('site_read alpha.test; echo "$SITE_KIND/$SITE_HINT"')
+        check(p.stdout == f'broken/{kind}\n', kind, body, p)
+        for args in [('static', 'alpha.test', c.root / 'srv/new'), ('redirect', 'alpha.test', 'https://new.example.com')]:
+            p = c.cli(*args)
+            check(p.returncode == 1 and '的设置被手动改过，脚本不敢自动改。' in p.stdout and exact(c) == before, args, body, p)
+
+
+def domain_with_port(c):
+    # Only commands that take a second argument may talk about one.
+    for command, more in [('info', []), ('rm', ['-y']), ('auth', ['--off'])]:
+        p = c.cli(command, 'alpha.test:80', *more)
+        check(p.returncode == 1 and '你的域名不需要带端口（Caddy 自动使用 80/443）。' in p.stderr and '第二个参数' not in p.stderr and '下一步' not in p.stderr, command, p)
+    p = c.cli('add', 'alpha.test:80', '3000')
+    check('后端写在第二个参数，顺序是：ecaddy add <你的域名> <后端>' in p.stderr, p)
+
+
+def busy_leftover(c):
+    # Another change holds the lock: nothing is written and no copy of the Caddyfile is left in the temporary directory.
+    add_site(c)
+    temporary = c.root / 'only-here'
+    temporary.mkdir()
+    c.env['TMPDIR'] = str(temporary)
+    c.tool('flock', 'case "$*" in *20*) exit 1;; esac; exec /usr/bin/flock "$@"')
+    before = exact(c)
+    p = c.cli('edit', 'alpha.test', '18081')
+    check(p.returncode != 0 and '配置事务锁暂忙' in p.stdout + p.stderr and exact(c) == before, p)
+    check(list(temporary.iterdir()) == [], [str(x) for x in temporary.rglob('*')])
 
 
 # Deleting a site that has more in it than the script wrote.
@@ -1177,6 +1233,8 @@ def real_redirect(c):
 
 
 CASES = [('m-narrow-layout', narrow_home),
+         ('z-adopt-prompt', adopt_prompt), ('z-emptied-section', emptied_section), ('z-redirect-to-another-port', other_port),
+         ('z-domain-with-port', domain_with_port), ('z-busy-leaves-nothing', busy_leftover),
          ('m-widths', home_widths),
          ('m-not-a-terminal', home_piped),
          ('m-numbers-still-work', home_numbers),

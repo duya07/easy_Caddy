@@ -652,7 +652,7 @@ undo_hint() {
 function caddy_commit_transaction() (
     umask 077
     local work=$1
-    caddy_config_lock || return 1
+    caddy_config_lock || { sudo rm -rf "$work"; return 1; }
     if ! caddy_validate_live_context "$work/candidate.caddy"; then
         echo "错误：候选 Caddyfile 校验失败，原文件未改动。"
         sudo rm -rf "$work"; return 1
@@ -1341,7 +1341,7 @@ function proxy_print_manual_sites() {
     fi
     rm -f -- "$tmp_json" "$tmp_err"
     [ -n "$records" ] || return 0
-    printf '\n'; ui_group 'Caddyfile 里手写的反代（脚本只显示，不会改动）'
+    printf '\n'; ui_group 'Caddyfile 里手写的反代'
     while IFS= read -r obj; do
         [ -n "$obj" ] || continue
         hosts=$(jq -r 'if (.hosts|length)==0 then "（所有域名）" else (.hosts|join(", ")) end' <<< "$obj")
@@ -1673,7 +1673,9 @@ site_read() {
         *) return 0 ;;
     esac
     # 用取出的目标重新生成一遍，必须和文件里的完全一致
-    if [ "$(site_section "$domain" "$SITE_KIND" "$target" | sed '1d;$d;s/^ *//')" != "$(printf '%s\n' "${rows[@]:3}")" ]; then
+    #   末尾加 x：命令替换会吃掉结尾的空行
+    if ! lines=$(site_section "$domain" "$SITE_KIND" "$target") ||
+        [ "$(sed '1d;$d;s/^ *//' <<< "$lines"; printf x)" != "$(printf '%s\n' "${rows[@]:3}"; printf x)" ]; then
         SITE_KIND=broken; return 0
     fi
     SITE_TARGET=$target SITE_SPAN=${rows[2]}
@@ -1784,7 +1786,7 @@ site_directory_notes() {
 
 # site_target_from <static|redirect> <输入> <域名>：整理并检查，结果放在 SITE_NEW；不能用时说明原因并返回 1
 site_target_from() {
-    local value host
+    local value host port
     SITE_NEW=''
     value=$(proxy_trim "$2"; printf x); value=${value%x}
     if [ "$1" = static ]; then
@@ -1801,8 +1803,13 @@ site_target_from() {
             return 1
         fi
         [[ ! "${value#*://}" =~ ^[^/?#]+/$ ]] || value=${value%/}
+        # 同一个域名的其它端口是另一个服务，可以跳；80 和 443 都会回到这个站点
+        host=${value#*://}; host=${host%%[/?#]*}; port=443
+        [[ ! "$host" =~ :([0-9]+)$ ]] || port=$((10#${BASH_REMATCH[1]}))
         host=${3,,}
-        if [ "$(site_url_host "$value")" = "${host%.}" ]; then ui_warn '不能跳转到自己。'; return 1; fi
+        if [ "$(site_url_host "$value")" = "${host%.}" ] && { [ "$port" = 80 ] || [ "$port" = 443 ]; }; then
+            ui_warn '不能跳转到自己。'; return 1
+        fi
     fi
     SITE_NEW=$value
 }
@@ -2323,8 +2330,9 @@ proxy_browse_menu() {
         ui_page '查看反向代理'
         show_reverse_proxies
         mapfile -t domains < <(proxy_registry_domains; site_domains)
-        manual=$(adopt_sites) prompt='输入编号管理，回车返回：'
-        [ -z "$manual" ] || prompt='输入编号管理，输入 m 接管手写站点，回车返回：'
+        # 只有 import 的站点看不出有没有反代，不为它提示接管
+        manual=$(adopt_sites | awk '$2 + $3 > 0') prompt='输入编号管理，回车返回：'
+        [ -z "$manual" ] || prompt='编号管理，m 接管手写站点，回车返回：'
         if ! ui_interactive || [ "${#domains[@]}$manual" = 0 ]; then ui_pause; return $?; fi
         printf '\n'
         while true; do
@@ -2387,7 +2395,7 @@ function delete_reverse_proxy() {
         target=$PROXY_PICKED
     fi
     if ! upstream=$(proxy_registry_upstream "$target"); then
-        if ! site_known "$target"; then echo "错误：没有找到这个反代：$target"; return 1; fi
+        if ! site_known "$target"; then echo "错误：没有找到这个站点：$target"; return 1; fi
         kind=site name=站点 upstream=${SITE_TARGET:-$(site_label)}
     fi
     printf '\n'; ui_field '将删除：' "https://$target  →  $upstream"
@@ -2806,8 +2814,8 @@ restore_from() (
     rm -rf -- "$RESTORE_WORK"; RESTORE_WORK=''
     trap - INT TERM HUP PIPE
 
-    ui_ok "已恢复 $count 个反代。"
-    [ "$sites" = 0 ] || ui_sub "静态网站和跳转：$sites 个"
+    if [ "$sites" = 0 ]; then ui_ok "已恢复 $count 个反代。"
+    else ui_ok "已恢复 $count 个反代、$sites 个静态网站和跳转。"; fi
     root=$(certificate_storage_root 2>/dev/null) && while IFS= read -r domain; do
         certificate_select_pair "$root" "$domain" >/dev/null 2>&1
         [ "$?" != 2 ] || { missing=yes; break; }
@@ -6058,12 +6066,12 @@ EOF
         cat <<'EOF'
 用法：ecaddy rm <你的域名> [--keep-cert | --delete-cert] [-y]
 
-删除反向代理。
-  --keep-cert    保留证书：转为“仅证书”站点继续自动续签，以后再添加反代可直接用。
+删除反代、静态网站或跳转。
+  --keep-cert    保留证书：转为“仅证书”站点继续自动续签，以后再添加站点可直接用。
                  只对用 ecaddy cert add / 续签设置管理过的域名有效。
   --delete-cert  证书一起删除（等同之后再执行 ecaddy cert rm）。
   -y, --yes      不再询问确认。
-  不加选项时：交互询问；配合 -y 时，管理过续签的域名默认保留证书，其余只删反代
+  不加选项时：交互询问；配合 -y 时，管理过续签的域名默认保留证书，其余只删站点
   （Caddy 存储里的证书文件不动，Caddy 不会再续签它）。
 
 示例：
@@ -6128,7 +6136,7 @@ EOF
     info)
         cat <<'EOF'
 用法：ecaddy info <你的域名>
-查看一个反代的后端、证书和复制状态。
+查看一个站点的后端（或目录、网址）、证书和复制状态。
 EOF
         ;;
     auth)
@@ -6144,7 +6152,7 @@ EOF
     undo)
         cat <<'EOF'
 用法：ecaddy undo [-y]
-撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。
+撤销最近一次添加、修改、删除或接管站点，或访问密码的改动。之后又改过配置的，不会撤销。
 EOF
         ;;
     doctor)
@@ -6228,9 +6236,9 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
 反向代理（访问 https://你的域名 → 转给后端）：
   add <你的域名> <后端>          添加反代，例如：ecaddy add app.example.com 3000
   edit <你的域名> <新后端>       只换后端，证书不变
-  rm <你的域名>                  删除反代（可选保留或删除证书）
-  ls                             列出所有反代及后端状态
-  info <你的域名>                查看一个反代的后端、证书和复制状态
+  rm <你的域名>                  删除反代、静态网站或跳转（可选保留或删除证书）
+  ls                             列出所有站点及后端状态
+  info <你的域名>                查看一个站点的后端（或目录、网址）、证书和复制状态
   adopt [你的域名]               把 Caddyfile 里手写的反代交给脚本管理；不写域名时只列出
   auth <你的域名>                给网站加访问密码，或用 --off 取消
   undo                           撤销最近一次添加、修改、删除或密码改动
@@ -6329,7 +6337,12 @@ ecaddy_domain_arg() {
     if ! out=$(proxy_normalize_domain "$2"); then
         out=${out#错误：}
         # 交互向导里的“下一步”在命令行中是第二个参数
-        case "$1" in static) what=目录 ;; redirect) what=网址 ;; adopt) out=${out/，后端端口在下一步填/} ;; esac
+        case "$1" in
+            add|edit) ;;
+            static) what=目录 ;;
+            redirect) what=网址 ;;
+            *) out=${out/，后端端口在下一步填/} ;;
+        esac
         out=${out//后端端口在下一步填/${what}写在第二个参数，顺序是：ecaddy $1 <你的域名> <$what>}
         certificate_error "$out"; return 1
     fi
@@ -6407,7 +6420,7 @@ ecaddy_cli() {
         info)
             [ "${#args[@]}" = 1 ] || { ecaddy_usage_error info '需要一个参数：<你的域名>。'; return 2; }
             domain=$(ecaddy_domain_arg info "${args[0]}") || return $?
-            site_known "$domain" || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            site_known "$domain" || { certificate_error "没有找到这个站点：$domain"; return 1; }
             proxy_site_summary "$domain" ;;
         auth)
             local user='' off=no
@@ -6429,7 +6442,7 @@ ecaddy_cli() {
                 [ ! -t 0 ] || { ecaddy_usage_error auth '请在终端里直接运行，或从标准输入传入密码。'; return 2; }
             fi
             ecaddy_need_caddy || return 1
-            site_known "$domain" || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            site_known "$domain" || { certificate_error "没有找到这个站点：$domain"; return 1; }
             if [ "$off" = yes ]; then proxy_auth_off "$domain"
             elif [ -n "$user" ]; then
                 if arg=$(proxy_auth_user_problem "$user"); then certificate_error "$arg"; return 1; fi

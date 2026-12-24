@@ -238,7 +238,7 @@ def auth_input_rules(c):
         check(auth(c, *args).returncode == 2, args)
     check(c.cli('auth').returncode == 2, 'domain is required')
     p = c.cli('auth', 'missing.test', '--user', 'me', stdin=PASSWORD)
-    check(p.returncode == 1 and '没有找到这个反代：missing.test' in p.stderr, p)
+    check(p.returncode == 1 and '没有找到这个站点：missing.test' in p.stderr, p)
     # A hash that does not look like bcrypt must never reach the Caddyfile.
     before = c.config.read_bytes()
     c.tool('caddy.real', 'exec "' + str(c.suite.caddy) + '" "$@"')
@@ -1755,7 +1755,7 @@ def help_and_status(c):
     before = exact(c)
     for command, lines in {
             'auth': ['用法：ecaddy auth <你的域名> [--user <用户名>] [--off]', '  ecaddy auth app.example.com --user me < 密码文件'],
-            'undo': ['用法：ecaddy undo [-y]', '撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。'],
+            'undo': ['用法：ecaddy undo [-y]', '撤销最近一次添加、修改、删除或接管站点，或访问密码的改动。之后又改过配置的，不会撤销。'],
             'doctor': ['用法：ecaddy doctor'],
             'backup': ['用法：ecaddy backup [文件]', '备份 Caddy 配置、反代登记、续签和复制设置。不含证书，恢复后 Caddy 会按需重新申请。'],
             'restore': ['用法：ecaddy restore <备份文件> [-y]', '用备份替换现在的配置。恢复前会自动再备份一次，失败时退回原样。']}.items():
