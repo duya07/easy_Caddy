@@ -106,13 +106,14 @@ def fake_ss(c):
 
 def port_list(c):
     fake_ss(c)
-    sockets(c, ('0.0.0.0:8080', 'docker-proxy'), ('[::]:8080', 'docker-proxy'), ('127.0.0.1:3000', 'node'), ('*:9000', ''), ('[::]:5000', 'java'),
+    sockets(c, ('0.0.0.0:8080', 'docker-proxy'), ('*:8080', 'docker-proxy'), ('127.0.0.1:3000', 'node'), ('*:9000', ''), ('[::ffff:127.0.0.1]:5000', 'java'),
+            ('[::ffff:0.0.0.0]:5001', 'mapped'), ('[::]:6001', 'six'), ('127.0.0.2:6002', 'other'), ('[::ffff:127.0.0.2]:6003', 'other'), ('127.0.0.10:6004', 'other'),
             ('127.0.0.53%lo:53', 'systemd-resolve'), ('127.0.0.1%lo:7000', 'local'), ('0.0.0.0:22', 'sshd'), ('*:443', 'caddy'), ('127.0.0.1:2019', 'caddy'),
             ('[::1]:6000', 'six'), ('192.0.2.7:7100', 'card'), ('127.0.0.1:10000', 'last'))
-    check(hint(c) == HINT + '     3000  node\n     5000  java\n     7000  local\n     8080  Docker 容器\n     9000\n    10000  last\n\n'.rstrip('\n') + '\n', hint(c))
+    check(hint(c) == HINT + '     3000  node\n     5000  java\n     5001  mapped\n     7000  local\n     8080  Docker 容器\n     9000\n    10000  last\n\n'.rstrip('\n') + '\n', hint(c))
     check(set((c.root / 'ss.trace').read_text().splitlines()) == {'-Hltnp'}, 'command')
     # The same port twice: the name that can be read wins. A socket shared with sshd is not a backend.
-    sockets(c, ('0.0.0.0:3000', ''), ('[::]:3000', 'node'))
+    sockets(c, ('0.0.0.0:3000', ''), ('*:3000', 'node'))
     (c.root / 'sockets').open('a').write('LISTEN 0 4096 *:22 *:* users:(("systemd",pid=1,fd=99),("sshd",pid=9,fd=3))\n')
     check(hint(c) == HINT + '     3000  node\n', hint(c))
 

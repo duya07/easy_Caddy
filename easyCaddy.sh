@@ -1040,7 +1040,8 @@ proxy_port_hint() {
             port=$4; sub(/^.*:/, "", port)
             address=substr($4, 1, length($4) - length(port) - 1); sub(/%lo$/, "", address)
             if (port !~ /^[0-9]+$/ || port == 53) next
-            if (address !~ /^127\.[0-9.]+$/ && address != "0.0.0.0" && address != "*" && address != "[::]") next
+            # [::] 是仅 IPv6（双栈显示为 *），从 127.0.0.1 连不上
+            if (address !~ /^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::ffff:(127\.0\.0\.1|0\.0\.0\.0)\])$/) next
             if ($0 ~ /"(caddy|sshd)",pid=/) next
             name=""
             if (match($0, /users:\(\(".*",pid=/)) {name=substr($0, RSTART + 9); sub(/",pid=.*/, "", name)}
