@@ -168,6 +168,7 @@ exec REAL "$@"
         for original, replacement in [('/etc/caddy/Caddyfile', str(self.config)),
                                       ('/root/caddy_reverse_proxies.txt', str(self.registry)),
                                       ('/etc/caddy', str(self.root)),
+                                      ('/etc/easy-caddy', str(self.root/'easy-caddy')),
                                       ('/etc/nginx/sites-available', str(self.root/'available')),
                                       ('/etc/nginx/sites-enabled', str(self.root/'enabled')),
                                       ('/etc/nginx/nginx.conf', str(self.master)),
