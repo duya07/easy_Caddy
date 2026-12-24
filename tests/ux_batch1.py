@@ -751,6 +751,153 @@ def suggestions(c):
     check(not (c.root / 'service.trace').exists(), 'suggestion must not run anything')
 
 
+# B1: records as Caddy 2.11 writes them to the journal.
+ACME = 'urn:ietf:params:acme:error:'
+
+
+def challenge(kind, detail, domain='alpha.test', ago=180, via='http-01'):
+    return json.dumps({'level': 'error', 'ts': time.time() - ago, 'logger': 'tls.issuance.acme.acme_client', 'msg': 'challenge failed',
+                       'identifier': domain, 'challenge_type': via,
+                       'problem': {'type': ACME + kind, 'title': '', 'detail': detail, 'instance': '', 'subproblems': None}})
+
+
+def summary(error, domain='alpha.test', ago=170):
+    return json.dumps({'level': 'error', 'ts': time.time() - ago, 'logger': 'tls.obtain', 'msg': 'could not get certificate from issuer',
+                       'identifier': domain, 'issuer': 'acme-v02.api.letsencrypt.org-directory', 'error': error})
+
+
+def obtained(domain='alpha.test', ago=60):
+    return json.dumps({'level': 'info', 'ts': time.time() - ago, 'logger': 'tls.obtain', 'msg': 'certificate obtained successfully',
+                       'identifier': domain, 'issuer': 'acme-v02.api.letsencrypt.org-directory'})
+
+
+def noise(domain='alpha.test'):
+    return [json.dumps({'level': 'error', 'ts': time.time(), 'logger': 'tls.obtain', 'msg': 'will retry', 'error': '[' + domain + '] Obtain: x', 'attempt': 1}),
+            json.dumps({'level': 'error', 'ts': time.time(), 'logger': 'tls', 'msg': 'job failed', 'identifier': domain,
+                        'error': domain + ': obtaining certificate: unable to acquire lock: open x.lock: no such file or directory'})]
+
+
+REASONS = {
+    'dns': ('域名还没有解析', '到域名商添加 A 记录，指向这台服务器的公网 IP。'),
+    'connection': ('外面连不上这台服务器的 80 或 443 端口', '检查云厂商安全组和本机防火墙，放行 TCP 80 和 443。'),
+    'unauthorized': ('验证请求到了别的机器或代理', '确认域名指向这台服务器；有 AAAA 记录也要一起核对。用了 Cloudflare 小黄云的，先改成“仅 DNS”再等签发。'),
+    'rate': ('申请次数太多，CA 暂时不再受理', '不要反复删除重申。Caddy 稍后会自动再试。'),
+    'rate-until': ('申请次数太多，CA 暂时不再受理', '不要反复删除重申。2026-12-30 08:15 UTC 之后会自动再试。'),
+    'caa': ('域名的 CAA 记录不允许这个 CA 签发', '到域名商修改或删除 CAA 记录。'),
+    'rejected': ('CA 不接受这个域名', '检查域名有没有写错；内网域名和示例域名申请不到公网证书。'),
+    'ca': ('这台服务器连不上证书颁发机构', '检查服务器能否访问外网、DNS 是否正常。')}
+LE = 'https://acme-v02.api.letsencrypt.org/acme/new-order'
+SAMPLES = [
+    ('dns', challenge('dns', 'DNS problem: NXDOMAIN looking up A for alpha.test - check that a DNS record exists for this domain')),
+    ('dns', challenge('dns', 'no valid A records found for alpha.test; no valid AAAA records found for alpha.test')),
+    ('dns', summary('[alpha.test] solving challenges: alpha.test: no solvers available (order=x): HTTP 400 ' + ACME + 'dns - DNS problem')),
+    ('connection', challenge('connection', '192.0.2.10: Fetching http://alpha.test/.well-known/acme-challenge/x: Timeout during connect (likely firewall problem)')),
+    ('connection', challenge('connection', '192.0.2.10: Fetching http://alpha.test/.well-known/acme-challenge/x: Connection refused')),
+    ('connection', challenge('unauthorized', 'Failed to connect to alpha.test:443 for the tls-alpn-01 challenge', via='tls-alpn-01')),
+    ('unauthorized', challenge('unauthorized', '192.0.2.10: Invalid response from http://alpha.test/.well-known/acme-challenge/x: 404')),
+    ('unauthorized', challenge('unauthorized', 'Cannot negotiate ALPN protocol "acme-tls/1" for tls-alpn-01 challenge', via='tls-alpn-01')),
+    ('rate', summary('[alpha.test] creating new order: attempt 1: ' + LE + ': HTTP 429 ' + ACME + 'rateLimited - too many failed authorizations (5) for "alpha.test" in the last 1h0m0s')),
+    ('rate-until', summary('[alpha.test] creating new order: attempt 1: ' + LE + ': HTTP 429 ' + ACME + 'rateLimited - too many certificates (5) already issued '
+                           'for this exact set of identifiers in the last 168h0m0s, retry after 2026-12-30 08:15:00 UTC: see https://letsencrypt.org/docs/rate-limits/')),
+    ('caa', challenge('caa', 'CAA record for alpha.test prevents issuance')),
+    ('rejected', summary('[alpha.test] creating new order: attempt 1: ' + LE + ': HTTP 400 ' + ACME + 'rejectedIdentifier - Cannot issue for "alpha.test": '
+                         'Domain name does not end with a valid public suffix (TLD)')),
+    ('ca', summary('[alpha.test] creating new order: provisioning client: performing request: Get "https://acme-v02.api.letsencrypt.org/directory": '
+                   'dial tcp: lookup acme-v02.api.letsencrypt.org: i/o timeout'))]
+
+
+def journal(c, *lines):
+    (c.root / 'journal').write_text('\n'.join(lines) + '\n')
+
+
+def reason(c, domain='alpha.test'):
+    p = c.call('certificate_failure_reason ' + domain)
+    lines = p.stdout.rstrip('\n').split('\n')
+    return p.returncode, tuple(lines[1:])
+
+
+def failure_classes(c):
+    c.env['TZ'] = 'UTC'
+    for kind, line in SAMPLES:
+        journal(c, 'not json {', *noise(), line, *noise())
+        check(reason(c) == (0, REASONS[kind]), kind, reason(c), line)
+    long = 'agent said \x1b[31mred\x07\u202e ' + 'x' * 400
+    journal(c, challenge('serverInternal', long))
+    code, lines = reason(c)
+    check(code == 0 and lines[0] == 'Caddy 报告了一个错误' and len(lines[1]) == 200, lines)
+    check(lines[1].startswith('agent said [31mred ') and not re.search('[\x00-\x1f\x7f-\x9f\u202e]', lines[1]), repr(lines[1]))
+
+
+def failure_rounds(c):
+    dns = challenge('dns', 'DNS problem: NXDOMAIN looking up A for alpha.test')
+    refused = challenge('connection', 'Connection refused', ago=100)
+    alpn = challenge('unauthorized', 'Cannot negotiate ALPN protocol', via='tls-alpn-01')
+    limited = summary('HTTP 429 ' + ACME + 'rateLimited - too many certificates')
+    generic = summary('[alpha.test] Obtain: something else')
+    none = (1, ())
+    for name, lines, expected in [
+            ('nothing', noise(), none),
+            ('other domains', [challenge('dns', 'NXDOMAIN', domain=x) for x in ['app.alpha.test', 'alpha.test.example.com', 'xalpha.test', 'beta.test']], none),
+            ('malformed', ['{"msg":"challenge failed","identifier":"alpha.test"', '[]', 'null', '"alpha.test challenge failed"',
+                           '{"msg":"challenge failed","identifier":["alpha.test"]}'], none),
+            ('succeeded later', [dns, generic, obtained()], none),
+            ('another domain succeeded', [dns, generic, obtained('beta.test')], (0, REASONS['dns'])),
+            ('failed after success', [obtained(), dns, generic], (0, REASONS['dns'])),
+            ('challenge preferred over summary', [dns, generic], (0, REASONS['dns'])),
+            ('http-01 preferred', [dns, alpn, generic], (0, REASONS['dns'])),
+            ('latest summary without challenge', [dns, generic, limited], (0, REASONS['rate'])),
+            ('earlier round ignored', [dns, generic, refused, generic], (0, REASONS['connection'])),
+            ('newer challenge after summary', [dns, limited, refused], (0, REASONS['connection'])),
+            ('uppercase identifier', [challenge('dns', 'NXDOMAIN', domain='ALPHA.test')], (0, REASONS['dns']))]:
+        journal(c, *lines)
+        check(reason(c) == expected, name, reason(c))
+
+
+def failure_display(c):
+    c.registry.write_text('alpha.test -> http://127.0.0.1:18080\nbeta.test -> http://127.0.0.1:18081\nokay.test -> http://127.0.0.1:18082\n')
+    c.certificate('okay.test')
+    c.tool('journalctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/journal.trace"; [ ! -e "$UX_ROOT/journal-fails" ] || exit 1; cat -- "$UX_ROOT/journal"')
+    journal(c, challenge('dns', 'NXDOMAIN'), challenge('dns', 'NXDOMAIN', domain='okay.test'))
+    title = '  ! 证书没有签发：域名还没有解析（3 分钟前）\n'
+    p = c.cli('cert', 'ls')
+    check(p.returncode == 0 and p.stdout.count(title) == 1 and REASONS['dns'][1] not in p.stdout, p.stdout)
+    check('正在等待签发' in p.stdout.split('beta.test')[1], 'unknown stays pending')
+    check((c.root / 'journal.trace').read_text() == '-u caddy -o cat -n 3000\n', 'one read for the whole list')
+    code, text = c.terminal(['/bin/bash', c.suite.script, 'cert', 'ls'], size=(40, 100))
+    check(title + '  ' + REASONS['dns'][1] + '\n  改好后不用重新添加，Caddy 会自动重试。\n' in text, text)
+    code, text = c.terminal(['/bin/bash', c.suite.script], [('请输入选项: ', '5\n'), ('请选择 > ', '1\n'), ('请输入编号 (0 返回): ', '1\n'),
+                            ('按回车返回', '\n'), ('请输入编号 (0 返回): ', '0\n'), ('请选择 > ', '0\n'), ('请输入选项: ', '0\n')], size=(50, 100))
+    check(title in text and REASONS['dns'][1] in text, 'details page', text)
+    (c.root / 'journal-fails').write_text('')
+    p = c.cli('cert', 'ls')
+    check(p.returncode == 0 and p.stdout.count('  读不到 Caddy 日志，暂时查不到原因。\n') == 1 and '证书没有签发' not in p.stdout, p.stdout)
+
+
+def failure_watch(c):
+    c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
+    c.tool('journalctl', 'echo x >> "$UX_ROOT/journal.trace"; cat -- "$UX_ROOT/journal"')
+    wait, hint = '还在等待可用证书', '可另开终端运行 ecaddy logs'
+    # Each refresh advances the clock by 10 seconds, so 13 refreshes pass the two-minute mark.
+    clock = 'unset SECONDS; SECONDS=0; ui_measure() { UI_COLS=100; SECONDS=$((SECONDS+10)); }; certificate_watch_domain alpha.test'
+    steps = [('请选择 > ', '\n')] + [(wait, 'x\n')] * 11 + [('回车继续等待', '\n'), (wait, 'r\n')]
+    journal(c, challenge('dns', 'NXDOMAIN'))
+    code, text = c.terminal_call(clock, steps)
+    check(code == 0 and text.count('证书没有签发：') == 1 and hint not in text, 'same reason repeated or hint shown', text)
+    reads = len((c.root / 'journal.trace').read_text().split())
+    check(3 <= reads <= 8, 'at most one read per 15 seconds', reads)
+    # The reason changes while waiting.
+    c.tool('journalctl', 'echo x >> "$UX_ROOT/journal.trace"; n=$(wc -l < "$UX_ROOT/journal.trace"); if [ "$n" -gt 3 ]; then cat -- "$UX_ROOT/second"; else cat -- "$UX_ROOT/journal"; fi')
+    (c.root / 'second').write_text(challenge('connection', 'Connection refused') + '\n')
+    (c.root / 'journal.trace').unlink()
+    code, text = c.terminal_call(clock, steps)
+    check(text.count('域名还没有解析') == 1 and text.count('证书没有签发：外面连不上') == 1, text)
+    # Without a known reason the old hint stays.
+    journal(c, *noise())
+    (c.root / 'second').write_text('')
+    code, text = c.terminal_call(clock, steps)
+    check('证书没有签发' not in text and hint in text, text)
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -781,7 +928,11 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a8-domain-selection-trims-and-lists-once', domain_selection),
          ('a8-backend-not-listening-hint', backend_hint),
          ('a8-command-help', command_help),
-         ('b6-command-suggestions', suggestions)]
+         ('b6-command-suggestions', suggestions),
+         ('b1-failure-classification', failure_classes),
+         ('b1-latest-round-only', failure_rounds),
+         ('b1-reason-shown-in-lists-and-details', failure_display),
+         ('b1-waiting-page-shows-changes-only', failure_watch)]
 
 
 def main():

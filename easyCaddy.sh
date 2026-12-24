@@ -2694,6 +2694,7 @@ function list_certificates() {
         dest=$(certificate_read_directory) || return 1
         printf '证书复制父目录：%s（域名子目录由脚本自动追加）。\n' "$dest"
     else printf '自动复制尚未设置父目录；这不影响 Caddy 自己申请和使用证书。\n'; fi
+    CERT_FAILURE_STATE=''
     [ -n "$domains" ] || { printf '\n还没有可显示的证书或域名（待签发/未发现）；可以选择“申请证书”。\n'; return 0; }
     while IFS= read -r domain; do
         registered=no
@@ -3544,6 +3545,109 @@ certificate_ui_export_result() {
     else printf '已复制，证书与私钥配对有效。'; fi
 }
 
+# 证书失败原因：只读 Caddy 日志，读一次可供多个域名使用。
+# certificate_failure_load：读日志，放进 CERT_FAILURE_LOG；CERT_FAILURE_STATE 为 ok 或 unreadable。
+# 要让结果传回来，必须直接调用，不能放在 $(…) 里。
+certificate_failure_load() {
+    CERT_FAILURE_LOG=''
+    if CERT_FAILURE_LOG=$(journalctl -u caddy -o cat -n 3000 2>/dev/null); then CERT_FAILURE_STATE=ok
+    else CERT_FAILURE_STATE=unreadable; fi
+    # 只留可能用到的行，后面逐个域名解析时更快
+    CERT_FAILURE_LOG=$(grep -E 'challenge failed|could not get certificate from issuer|certificate obtained successfully' <<< "$CERT_FAILURE_LOG")
+}
+
+# 一轮以“could not get certificate from issuer”汇总行结尾；同一轮里的 challenge failed 更具体，
+# 优先用它（多条时先选 http-01）。汇总行之后又有新的 challenge failed 就用新的；签发成功则清空。
+# 日志来自外部：输出前去掉控制字符和文字方向控制符，原文最多 200 字。
+CERT_FAILURE_JQ='
+def clean: tostring | explode | map(select(. >= 32 and (. < 127 or . > 159)
+    and (. < 8203 or . > 8207) and (. < 8232 or . > 8238) and (. < 8294 or . > 8297))) | implode;
+def pick: (map(select(.challenge_type == "http-01")) | last) // last;
+reduce (inputs | fromjson? | select(type == "object")
+    | select((.identifier | type) == "string" and (.identifier | ascii_downcase) == $domain)) as $r
+  ({round: [], result: null};
+   if $r.msg == "certificate obtained successfully" then {round: [], result: null}
+   elif $r.msg == "challenge failed" then .round += [$r]
+   elif $r.msg == "could not get certificate from issuer" then {round: [], result: (if (.round | length) > 0 then (.round | pick) else $r end)}
+   else . end)
+| (if (.round | length) > 0 then (.round | pick) else .result end)
+| select(. != null)
+| (if .msg == "challenge failed" then (.problem | if type == "object" then . else {} end) else {detail: .error} end) as $p
+| (($p.detail // "") | clean) as $text
+| (($p.type // "" | clean | capture("error:(?<t>[A-Za-z]+)") | .t)
+   // ($text | capture("urn:ietf:params:acme:error:(?<t>[A-Za-z]+)") | .t) // "-") as $type
+| (($text | capture("retry after (?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?(Z| UTC)?)") | .t) // "-") as $retry
+| [(if (.ts | type) == "number" then (.ts | floor | tostring) else "-" end), $type, $retry, $text[0:200],
+   ($text | test("NXDOMAIN|[Nn]o valid A records|[Nn]o valid IP addresses") | tostring),
+   ($text | test("Failed to connect|[Tt]imeout|[Tt]imed out|refused") | tostring),
+   ($text | test("provisioning client|dial tcp") | tostring),
+   ($text | test("HTTP 429|too many ") | tostring)]
+| join("\u001f")
+'
+
+# certificate_failure_reason <域名>：输出三行——失败时间（epoch，未知为 -）、标题、下一步
+# 返回 0 有失败，1 没有失败记录，2 日志读不到
+certificate_failure_reason() {
+    local domain=${1,,} record ts type retry text dns connect ca limited title next when
+    [ -n "${CERT_FAILURE_STATE:-}" ] || certificate_failure_load
+    [ "$CERT_FAILURE_STATE" = ok ] || return 2
+    record=$(jq -nRr --arg domain "${domain%.}" "$CERT_FAILURE_JQ" <<< "$CERT_FAILURE_LOG" 2>/dev/null) || return 2
+    [ -n "$record" ] || return 1
+    IFS=$'\037' read -r ts type retry text dns connect ca limited <<< "$record"
+    # 先看 ACME 类型，再看文字；有的 CA 会把连不上 443 归到 unauthorized
+    case "$type" in
+        dns|connection|caa|rejectedIdentifier) ;;
+        rateLimited) type=rate ;;
+        unauthorized)
+            if [ "$connect" = true ]; then type=connection
+            elif [ "$dns" = true ]; then type=dns; fi ;;
+        -)  if [ "$limited" = true ]; then type=rate
+            elif [ "$ca" = true ]; then type=ca
+            elif [ "$dns" = true ]; then type=dns
+            elif [ "$connect" = true ]; then type=connection
+            else type=other; fi ;;
+        *) type=other ;;
+    esac
+    case "$type" in
+        dns) title='域名还没有解析'; next='到域名商添加 A 记录，指向这台服务器的公网 IP。' ;;
+        connection) title='外面连不上这台服务器的 80 或 443 端口'; next='检查云厂商安全组和本机防火墙，放行 TCP 80 和 443。' ;;
+        unauthorized) title='验证请求到了别的机器或代理'
+            next='确认域名指向这台服务器；有 AAAA 记录也要一起核对。用了 Cloudflare 小黄云的，先改成“仅 DNS”再等签发。' ;;
+        rate) title='申请次数太多，CA 暂时不再受理'; next='不要反复删除重申。'
+            if [ "$retry" = - ]; then next+='Caddy 稍后会自动再试。'
+            else when=$(date -d "$retry" '+%Y-%m-%d %H:%M %Z' 2>/dev/null) || when=$retry; next+="$when 之后会自动再试。"; fi ;;
+        caa) title='域名的 CAA 记录不允许这个 CA 签发'; next='到域名商修改或删除 CAA 记录。' ;;
+        rejectedIdentifier) title='CA 不接受这个域名'; next='检查域名有没有写错；内网域名和示例域名申请不到公网证书。' ;;
+        ca) title='这台服务器连不上证书颁发机构'; next='检查服务器能否访问外网、DNS 是否正常。' ;;
+        *) title='Caddy 报告了一个错误'; next=$text ;;
+    esac
+    printf '%s\n%s\n%s\n' "$ts" "$title" "$next"
+}
+
+# certificate_failure_show <域名> [title]：显示失败原因；第二个参数为 title 时只显示标题一行
+# 返回值同 certificate_failure_reason。等待页、站点页、证书详情共用。
+certificate_failure_show() {
+    local reason rc ts title next age=''
+    [ -n "${CERT_FAILURE_STATE:-}" ] || certificate_failure_load
+    reason=$(certificate_failure_reason "$1"); rc=$?
+    if [ "$rc" = 2 ]; then
+        # 列表里有多个域名时只说一次
+        [ "$CERT_FAILURE_STATE" = unreadable-shown ] || ui_sub '读不到 Caddy 日志，暂时查不到原因。'
+        CERT_FAILURE_STATE=unreadable-shown
+        return 2
+    fi
+    [ "$rc" = 0 ] || return 1
+    { IFS= read -r ts; IFS= read -r title; IFS= read -r next; } <<< "$reason"
+    if [ "$ts" != - ]; then
+        age=$((($(date +%s) - ts) / 60)); [ "$age" -ge 0 ] || age=0
+        age="（$age 分钟前）"
+    fi
+    ui_warn "证书没有签发：$title$age"
+    [ "${2:-}" != title ] || return 0
+    ui_sub "$next"
+    ui_sub '改好后不用重新添加，Caddy 会自动重试。'
+}
+
 certificate_ui_domain_status() {
      local root=$1 domain=$2 registered=$3 dest=$4 cert='' code times expires starts now days issuer found auto line
      if ui_color_enabled; then ui_paint "1;35" "  ◆ "; ui_paint "96" "$domain"; printf "\n"; else printf '\n  域名：%s\n' "$domain"; fi
@@ -3570,6 +3674,7 @@ certificate_ui_domain_status() {
          else
              if ui_color_enabled; then printf '  '; ui_paint "1;33" "● 等待签发"; printf '\n'; else printf '  正在等待签发\n'; fi
              ui_sub '目前没有可用证书（待签发/未发现）'
+             if [ -t 1 ]; then certificate_failure_show "$domain"; else certificate_failure_show "$domain" title; fi
          fi
      else return 1; fi
      auto=$(certificate_automation_describe "$domain") || return 1
@@ -3590,8 +3695,15 @@ certificate_ui_domain_status() {
      fi
 }
 
+# certificate_failure_summary <域名>：原因的标题和下一步（不含时间），用来判断有没有变化
+certificate_failure_summary() {
+    local reason rc
+    reason=$(certificate_failure_reason "$1"); rc=$?
+    case "$rc" in 0) printf '%s\n' "${reason#*$'\n'}" ;; 2) printf 'unreadable\n' ;; esac
+}
+
 certificate_watch_domain() {
-    local domain=$1 root domains dest='' registered=no answer code cert elapsed began=0
+    local domain=$1 root domains dest='' registered=no answer code cert elapsed began=0 reason='' latest checked
     # Scripts and workers must never consume extra input or do interactive writes.
     ui_interactive || return 0
     validate_proxy_domain "$domain" >/dev/null || return 1
@@ -3601,6 +3713,7 @@ certificate_watch_domain() {
         registered=yes; dest=$(certificate_read_directory) || return 1
     fi
     printf '\n'; ui_group '证书签发进度'
+    CERT_FAILURE_STATE=''
     certificate_ui_domain_status "$root" "$domain" "$registered" "$dest" || return 1
     cert=$(certificate_select_pair "$root" "$domain"); code=$?
     if [ "$code" = 0 ]; then
@@ -3613,6 +3726,8 @@ certificate_watch_domain() {
     ui_sub '回车 = 留在此页每 3 秒刷新　　r = 返回菜单（Caddy 和后台任务会继续申请）'
     ui_read answer '请选择 > ' || return 0
     [ -z "$answer" ] || return 0
+    # 上面的状态里已经显示过这条原因；没变化就不再重复
+    reason=$(certificate_failure_summary "$domain"); checked=$SECONDS
     began=$SECONDS
     while true; do
         cert=$(certificate_select_pair "$root" "$domain"); code=$?
@@ -3628,9 +3743,18 @@ certificate_watch_domain() {
         fi
         [ "$code" = 2 ] || return 1
         elapsed=$((SECONDS-began)); ui_measure
+        # 日志最多每 15 秒查一次
+        if [ $((SECONDS-checked)) -ge 15 ]; then
+            certificate_failure_load; checked=$SECONDS
+            latest=$(certificate_failure_summary "$domain")
+            if [ "$latest" != "$reason" ]; then
+                reason=$latest
+                [ -z "$reason" ] || certificate_failure_show "$domain"
+            fi
+        fi
         printf '\r  已等待 %s 秒，还在等待可用证书。输入 r 并回车可返回菜单。\n' "$elapsed"
         if [ "$elapsed" -ge 120 ]; then
-            ui_warn '已经等了两分钟还没签发。可另开终端运行 ecaddy logs 查看 Caddy 报的原因。'
+            case "$reason" in ''|unreadable) ui_warn '已经等了两分钟还没签发。可另开终端运行 ecaddy logs 查看 Caddy 报的原因。' ;; esac
             ui_read answer '回车继续等待，输入其它内容返回菜单：' || return 0
             [ -z "$answer" ] || return 0
             began=$SECONDS
@@ -3893,6 +4017,7 @@ certificate_browse_menu() {
     ui_sub "$sel_domain"
     printf "\n"
     local detail_rc=0
+    CERT_FAILURE_STATE=''
     certificate_ui_domain_status "$root" "$sel_domain" "$reg_flag" "$dest"
     detail_rc=$?
     if ! ui_pause; then
