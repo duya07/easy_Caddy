@@ -272,6 +272,21 @@ def auth_prompts(c):
         check(code == 1 and '已取消' in out and c.config.read_text() == text, steps, out)
 
 
+def auth_typed_early(c):
+    """Typing or pasting the moment a prompt appears, before read has started, must not show either."""
+    text = site(c, proxy(LOCAL))
+    slow = 'read() { [ "$1" != -rs ] || sleep .5; builtin read "$@"; }; '
+    first, second = ('不显示）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n')
+    echo = '; code=$?; stty -a | grep -Eo -- "-?echo\\b"; exit "$code"'
+    for steps, code in [([first, second], 0), ([first, ('再输一遍：', 'other-one\n'), first, second], 0),
+                        ([first, ('再输一遍：', '\x04')], 1), ([('不显示）：', '\x04')], 1)]:
+        c.config.write_text(text)
+        result, out = c.terminal_call(slow + 'proxy_auth_set alpha.test me' + echo, steps)
+        check(result == code and (SET in out) == (code == 0), out)
+        check('dor &' not in out and 'other-one' not in out, 'password on the screen', out)
+        check(out.endswith('\necho\n'), 'typing must be visible again', out)
+
+
 def auth_interrupt(c):
     """Ctrl-C on a controlling terminal: nothing changes and typing is visible again."""
     text = site(c, proxy(LOCAL))
@@ -1366,7 +1381,7 @@ def doctor_certificates(c):
     doctor(c, 0, fine)
     replace_certificate(c, -7 * 3600, 3600)
     doctor(c, 1, late.format(0))
-    replace_certificate(c, -86 * day, 4 * day)
+    replace_certificate(c, -86 * day, 4 * day - 3600)
     rule(c, 'on 3 active')
     doctor(c, 0, fine)
     rule(c, 'on 30 active')
@@ -1470,6 +1485,7 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('e3-set-change-and-remove', auth_round_trip),
          ('e3-input-rules-and-exit-status', auth_input_rules),
          ('e3-prompts', auth_prompts),
+         ('e3-typed-early-stays-hidden', auth_typed_early),
          ('e3-interrupt-restores-echo', auth_interrupt),
          ('e3-password-never-leaves-the-shell', auth_no_leak),
          ('e3-errors-hide-the-hash', auth_errors_hide_hash),

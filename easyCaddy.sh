@@ -1427,6 +1427,9 @@ proxy_auth_set() (
             user=$(proxy_trim "$user")
             if problem=$(proxy_auth_user_problem "$user"); then ui_warn "$problem"; user=''; fi
         done
+        # 先关回显再显示提示：read -s 自己关得晚，提示一出现就输入或粘贴的内容会显示出来
+        trap '[ -z "$saved" ] || stty "$saved"' EXIT
+        [ -z "$saved" ] || stty -echo
         while true; do
             proxy_auth_read_secret password '密码（至少 8 位，输入时不显示）：' || return 1
             if problem=$(proxy_auth_password_problem); then ui_warn "$problem"; continue; fi
@@ -1434,6 +1437,7 @@ proxy_auth_set() (
             [ "$password" != "$again" ] || break
             ui_warn '两次输入不一样，请重新输入。'
         done
+        [ -z "$saved" ] || stty "$saved"
     else
         IFS= read -r password || :
         if problem=$(proxy_auth_password_problem); then certificate_error "$problem"; return 1; fi
