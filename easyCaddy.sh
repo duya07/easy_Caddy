@@ -730,6 +730,8 @@ function apply_reverse_proxy() {
     if [ "$rc" -eq 10 ]; then
         # 之前“单独申请证书”留下的占位站点：换成反代，并保留其中的续签设置。
         if ! proxy_adopt_placeholder "$work" "$domain"; then
+            site_read "$domain" "$work/original.caddy"
+            case "$SITE_KIND" in static|redirect) site_domain_free "$domain" proxy; sudo rm -rf "$work"; return 1 ;; esac
             echo "错误：Caddyfile 里已经有 ${domain} 的站点，但它不是本脚本添加的反代。"
             echo "      为避免覆盖你手写的配置，请先在“手动编辑配置”里删除或修改该站点。"
             sudo rm -rf "$work"; return 1
@@ -779,7 +781,7 @@ function apply_reverse_proxy() {
 #   在站点块顶层找到脚本生成的那一段 reverse_proxy，只换这一段，其余逐字节不变。
 #   比较时不看每行首尾空白（容忍 caddy fmt 和 CRLF）；找不到或不止一处时返回 1。
 function proxy_replace_backend() {
-    local input=$1 output=$2 domain=$3 old=$4 new=$5 lines size span begin end first indent unit eol='' line
+    local input=$1 output=$2 domain=$3 old=$4 new=$5 lines size span begin end
     lines=$(caddy_site_span "$input" "$domain" lines) && size=$(wc -c < "$input") || return 1
     span=$(LC_ALL=C awk -v total="$size" '
         function trim(value) {gsub(/^[ \t\r]+|[ \t\r]+$/, "", value); return value}
@@ -797,19 +799,23 @@ function proxy_replace_backend() {
             print begin, (end > total ? total : end)
         }' <(printf '%s\n' "$lines") <(build_proxy_block "$domain" "$old" | sed '1d;$d') "$input") || return 1
     read -r begin end <<< "$span"
+    build_proxy_block "$domain" "$new" | sed '1d;$d' | caddy_replace_lines "$input" "$begin" "$end" > "$output"
+}
+
+# caddy_replace_lines <输入> <起> <止>：输出把这段字节换成标准输入之后的内容，其余逐字节不变
+#   新内容按 4 个空格一级缩进给出，写入时沿用原来的缩进和换行符
+caddy_replace_lines() {
+    local input=$1 begin=$2 end=$3 first indent unit='    ' eol='' line
     IFS= read -r first < <(tail -c "+$((begin + 1))" -- "$input")
-    # 新写法沿用原来的缩进和换行符
-    indent=${first%%[![:space:]]*}; unit='    '
+    indent=${first%%[![:space:]]*}
     [[ "$indent" != *$'\t'* ]] || unit=$'\t'
     [[ "$first" != *$'\r' ]] || eol=$'\r'
-    {
-        head -c "$begin" -- "$input" &&
-            build_proxy_block "$domain" "$new" | sed '1d;$d' | while IFS= read -r line; do
-                line=${line#'    '}
-                [[ "$line" != '    '* ]] || line=$unit${line#'    '}
-                printf '%s%s%s\n' "$indent" "$line" "$eol"
-            done && tail -c "+$((end + 1))" -- "$input"
-    } > "$output"
+    head -c "$begin" -- "$input" &&
+        while IFS= read -r line; do
+            line=${line#'    '}
+            [[ "$line" != '    '* ]] || line=$unit${line#'    '}
+            printf '%s%s%s\n' "$indent" "$line" "$eol"
+        done && tail -c "+$((end + 1))" -- "$input"
 }
 
 # registry_without_line <源> <输出> <物理行号>：按字节去掉注册表中的一行
@@ -998,9 +1004,9 @@ function build_proxy_block_with_policy() {
     done < <(build_proxy_block "$domain" "$upstream")
 }
 
-# 本机解析提示：只提示，不阻止（DNS 可能尚未生效）
+# proxy_dns_hint <域名> [名称]：本机解析提示，只提示，不阻止（DNS 可能尚未生效）
 function proxy_dns_hint() {
-    local domain=$1 addrs
+    local domain=$1 name=${2:-反代} addrs
     [ "${EASY_CADDY_TEST_MODE:-0}" != 1 ] || return 0
     [[ "$domain" =~ ^[0-9.]+$ || "$domain" == \[* ]] && return 0
     command -v getent >/dev/null 2>&1 || return 0
@@ -1008,7 +1014,7 @@ function proxy_dns_hint() {
     if [ -n "$addrs" ]; then
         ui_sub "DNS 解析：$domain → $addrs（请确认是这台服务器的公网 IP）"
     else
-        ui_warn "暂时解析不到 $domain。反代会先加上，证书要等解析生效、80/443 可从公网访问后才能签发。"
+        ui_warn "暂时解析不到 $domain。${name}会先加上，证书要等解析生效、80/443 可从公网访问后才能签发。"
     fi
 }
 
@@ -1077,6 +1083,18 @@ function proxy_read_backend() {
     done
 }
 
+# proxy_read_domain：第 1 步，循环读取直到合法，结果放 PROXY_DOMAIN
+proxy_read_domain() {
+    local input
+    ui_group '第 1 步：你的域名（访问者在浏览器里输入的地址）'
+    ui_sub '必须已解析到这台服务器，例如 app.example.com；不要带 http:// 和端口'
+    while true; do
+        ui_read input '你的域名：' || { ui_warn '输入结束，已取消。'; return 1; }
+        ! PROXY_DOMAIN=$(proxy_normalize_domain "$input") || return 0
+        ui_warn "${PROXY_DOMAIN#错误：}"
+    done
+}
+
 # proxy_show_plan <域名> <后端>：执行前把“谁转给谁”讲清楚
 function proxy_show_plan() {
     local domain=$1 upstream=$2 port
@@ -1094,17 +1112,12 @@ function proxy_show_plan() {
 
 # proxy_wizard <any|local|remote>：交互式添加反代
 function proxy_wizard() {
-    local kind=${1:-any} input domain existing mode=add rc tmp
+    local kind=${1:-any} input domain existing mode=add
     ui_sub '访问者打开 https://你的域名 时，Caddy 会把请求转给后端服务，'
     ui_sub '并自动为“你的域名”申请、续签 HTTPS 证书。'
     printf '\n'
-    ui_group '第 1 步：你的域名（访问者在浏览器里输入的地址）'
-    ui_sub '必须已解析到这台服务器，例如 app.example.com；不要带 http:// 和端口'
-    while true; do
-        ui_read input '你的域名：' || { ui_warn '输入结束，已取消。'; return 1; }
-        if domain=$(proxy_normalize_domain "$input"); then break; fi
-        ui_warn "${domain#错误：}"
-    done
+    proxy_read_domain || return 1
+    domain=$PROXY_DOMAIN
     if existing=$(proxy_registry_upstream "$domain"); then
         ui_warn "$domain 已经有反向代理：→ $existing"
         ui_read input '要把它改成新的后端吗？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
@@ -1112,21 +1125,7 @@ function proxy_wizard() {
             y|yes) mode=replace ;;
             *) ui_sub '已取消，原配置保持不变。'; return 1 ;;
         esac
-    elif [ -f "$CADDYFILE" ]; then
-        caddy_site_span "$CADDYFILE" "$domain" check 2>/dev/null; rc=$?
-        if [ "$rc" = 10 ]; then
-            tmp=$(mktemp) || return 1
-            if caddy_site_text "$CADDYFILE" "$domain" > "$tmp" && certificate_site_is_placeholder "$tmp" "$domain"; then
-                ui_sub "这个域名之前单独申请过证书，添加反代后会直接沿用这张证书。"
-            else
-                rm -f -- "$tmp"
-                ui_warn "Caddyfile 里已有 $domain 的手写站点，脚本不会覆盖它。"
-                ui_sub '请先用“手动编辑配置”删除或修改那个站点，再回来添加。'
-                return 1
-            fi
-            rm -f -- "$tmp"
-        fi
-    fi
+    else site_domain_free "$domain" proxy || return 1; fi
     proxy_dns_hint "$domain"
     printf '\n'
     ui_group '第 2 步：后端地址（要被反代的服务）'
@@ -1316,7 +1315,7 @@ function proxy_print_manual_sites() {
     if ! command -v caddy >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
         printf '\n'; ui_sub '（缺少 caddy 或 jq，暂时无法列出 Caddyfile 里的手写站点）'; return 0
     fi
-    managed=$({ proxy_registry_domains; certificate_placeholder_domains; } 2>/dev/null |
+    managed=$({ proxy_registry_domains; certificate_placeholder_domains; site_domains; } 2>/dev/null |
         tr '[:upper:]' '[:lower:]' | sed 's/\.$//' | jq -R . | jq -sc .) || managed='[]'
     tmp_json=$(mktemp) || return 1
     tmp_err=$(mktemp) || { rm -f -- "$tmp_json"; return 1; }
@@ -1344,7 +1343,7 @@ function proxy_print_manual_sites() {
 # 查看反向代理：脚本管理的 + 只申请证书的 + 手写的
 #--------------------------------------------
 show_reverse_proxies() (
-    local count placeholders domain failed=0
+    local count sites placeholders domain failed=0
     count=$(proxy_registry_domains | wc -l)
     ui_group "脚本添加的反向代理（${count} 个）"
     if [ -L "$PROXY_CONFIG_FILE" ]; then
@@ -1353,6 +1352,11 @@ show_reverse_proxies() (
         ui_sub '还没有。可以在主菜单选“添加反向代理”。'
     else
         proxy_print_registry_table yes
+    fi
+    sites=$(site_domains | wc -l)
+    if [ "$sites" -gt 0 ]; then
+        printf '\n'; ui_group "静态网站和跳转（$sites 个）"
+        site_print_table "$((count + 1))"
     fi
     placeholders=$(certificate_placeholder_domains 2>/dev/null)
     if [ -n "$placeholders" ]; then
@@ -1420,8 +1424,14 @@ proxy_auth_describe() {
     esac
 }
 
-# proxy_auth_editable <域名>：手写的登录设置和不完整的标记都不自动改
+# proxy_auth_editable <域名> [Caddyfile]：手写的登录设置和不完整的标记都不自动改
+#   Caddy 先处理跳转再查密码，跳转设了密码也拦不住
 proxy_auth_editable() {
+    site_read "$1" "${2:-$CADDYFILE}"
+    case "$SITE_KIND" in
+        redirect) ui_warn '跳转不支持访问密码。'; return 1 ;;
+        broken) site_broken_notice "$1"; return 1 ;;
+    esac
     case "$PROXY_AUTH_STATE" in
         set|none) return 0 ;;
         manual) ui_warn '这个网站里已经有手写的登录设置，脚本不会改它。'; ui_sub '请用 ecaddy caddyfile 修改。' ;;
@@ -1441,7 +1451,7 @@ proxy_auth_commit() {
     work=$(mktemp -d) || return 1
     if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
     proxy_auth_read "$domain" "$work/original.caddy"
-    if ! proxy_auth_editable "$domain"; then sudo rm -rf "$work"; return 1; fi
+    if ! proxy_auth_editable "$domain" "$work/original.caddy"; then sudo rm -rf "$work"; return 1; fi
     read -r begin end <<< "$PROXY_AUTH_SPAN"
     if ! {
         head -c "$begin" -- "$work/original.caddy" && {
@@ -1559,15 +1569,462 @@ proxy_auth_menu() {
 }
 
 #--------------------------------------------
-# 单个站点：摘要（ecaddy info 与站点页共用）和管理页，只用于脚本登记的反代
+# 静态网站和跳转：只在 Caddyfile 的站点块里做标记段；登记文件里只有反代
+#   （1.1.0 会把登记文件里的每一行都当成反代，改一次就会写坏这两类站点）
 #--------------------------------------------
-# proxy_site_summary <域名>：后端、证书、复制、密码各一行；证书没下来时附上原因
+# site_text_bad <文本>：含有会改变 Caddyfile 写法的字符时返回 0
+site_text_bad() {
+    local LC_ALL=C pattern='[[:cntrl:]"{}\\`]'
+    [[ "$1" =~ $pattern ]] && return 0
+    LC_ALL=C.UTF-8 pattern='[[:cntrl:]]'
+    [[ "$1" =~ $pattern ]]
+}
+
+# site_url_host <网址>：输出主机名（小写，不含账号、端口和结尾点）
+site_url_host() {
+    local host=${1#*://}
+    host=${host%%[/?#]*}; host=${host##*@}
+    [[ ! "$host" =~ ^(.*):[0-9]*$ ]] || host=${BASH_REMATCH[1]}
+    host=${host,,}; printf '%s' "${host%.}"
+}
+
+# site_target_ok <static|redirect> <目标>：能不能安全地写进 Caddyfile
+site_target_ok() {
+    ! site_text_bad "$2" || return 1
+    case "$1" in
+        static) [[ "$2" == /* ]] ;;
+        redirect)
+            # Caddy 用 Unicode 空白分隔参数，比 [[:space:]] 多。按字节写：
+            #   U+0085 U+00A0 U+1680 U+2000–200A U+2028 U+2029 U+202F U+205F U+3000
+            local LC_ALL=C pattern=$'[ \t]|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80'
+            [[ ! "$2" =~ $pattern ]] && [[ "$2" == http://* || "$2" == https://* ]] && [ -n "$(site_url_host "$2")" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# site_section <域名> <static|redirect> <目标>：输出标记段；目标不能用时不输出并返回 1
+#   隐藏文件必须用具名匹配器：error */.* 404 会把所有页面都变成 404
+site_section() {
+    local domain=$1 kind=$2 target=$3
+    validate_proxy_domain "$domain" >/dev/null && site_target_ok "$kind" "$target" || return 1
+    printf '    # easy-caddy-site-begin %s %s\n' "$domain" "$kind"
+    if [ "$kind" = static ]; then
+        printf '    %s\n' "root * \"$target\"" '@easy_caddy_hidden {' '    path */.*' '    not path /.well-known/*' '}' \
+            'error @easy_caddy_hidden 404' 'file_server'
+    else
+        # 只写到域名时保留访问的路径
+        [[ "${target#*://}" == *[/?#]* ]] || target+='{uri}'
+        printf '    redir %s\n' "$target"
+    fi
+    printf '    # easy-caddy-site-end %s\n' "$domain"
+}
+
+# site_read <域名> [Caddyfile]：结果放在 SITE_KIND 和 SITE_TARGET
+#   static、redirect；none 没有标记段；broken 标记段被改过或站点写法认不出来
+#   SITE_HINT：开始标记里写的类型，broken 时用来显示；SITE_SPAN：标记段的起止字节
+site_read() {
+    local domain=${1,,} file=${2:-$CADDYFILE} lines rc target
+    local -a rows
+    domain=${domain%.}
+    SITE_KIND=none SITE_TARGET='' SITE_HINT='' SITE_SPAN=''
+    [ -f "$file" ] && grep -Fq '# easy-caddy-site-' "$file" 2>/dev/null || return 0
+    if ! lines=$(caddy_site_span "$file" "$domain" lines 2>/dev/null); then
+        # 站点不在就是没有；写法认不出来而标记还在，按被改过处理
+        caddy_site_span "$file" "$domain" check 2>/dev/null; rc=$?
+        [ "$rc" != 0 ] || return 0
+        SITE_HINT=$(LC_ALL=C awk -v domain="$domain" '
+            $1 == "#" && $2 ~ /^easy-caddy-site-(begin|end)$/ && $3 == domain {found=1; if ($4 ~ /^(static|redirect)\r?$/) {sub(/\r$/, "", $4); hint=$4}}
+            END {if (!found) exit 1; print hint}' "$file") && SITE_KIND=broken
+        return 0
+    fi
+    mapfile -t rows < <(LC_ALL=C awk -v domain="$domain" '
+        FNR == 1 {file++}
+        file == 1 {if ($1 != "") {top[$1]=1; if (!low) low=$1+0; high=$1+0}; next}
+        {begin=offset; offset+=length($0)+1}
+        FNR < low+0 || FNR > high+0 {next}
+        {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
+        text ~ /^# easy-caddy-site-/ {
+            count=split(text, word, " ")
+            if (word[4] == "static" || word[4] == "redirect") hint=word[4]
+            if ((FNR in top) && !seen && count == 4 && text == "# easy-caddy-site-begin " domain " " hint) {seen=inside=1; first=begin; next}
+            if ((FNR in top) && inside && text == "# easy-caddy-site-end " domain) {inside=0; last=offset; next}
+            bad=1; next
+        }
+        inside {body[++size]=text}
+        END {
+            print ((bad || inside) ? "broken" : seen ? hint : "none"); print hint; print first+0, last+0
+            for (i=1; i<=size; i++) print body[i]
+        }' <(printf '%s\n' "$lines") "$file")
+    SITE_KIND=${rows[0]:-broken} SITE_HINT=${rows[1]:-}
+    case "$SITE_KIND" in
+        static) target=${rows[3]:-}; target=${target#'root * "'}; target=${target%'"'} ;;
+        redirect) target=${rows[3]:-}; target=${target#'redir '}; target=${target%'{uri}'} ;;
+        *) return 0 ;;
+    esac
+    # 用取出的目标重新生成一遍，必须和文件里的完全一致
+    if [ "$(site_section "$domain" "$SITE_KIND" "$target" | sed '1d;$d;s/^ *//')" != "$(printf '%s\n' "${rows[@]:3}")" ]; then
+        SITE_KIND=broken; return 0
+    fi
+    SITE_TARGET=$target SITE_SPAN=${rows[2]}
+}
+
+# site_domains [Caddyfile]：按文件顺序列出有标记段的域名
+site_domains() {
+    local file=${1:-$CADDYFILE} domain
+    [ -f "$file" ] && [ -r "$file" ] || return 0
+    LC_ALL=C awk '{gsub(/^[ \t\r]+|[ \t\r]+$/, "")} /^# easy-caddy-site-(begin|end) / {if (!seen[$3]++) print $3}' "$file" |
+        while IFS= read -r domain; do
+            validate_proxy_domain "$domain" >/dev/null 2>&1 || continue
+            site_read "$domain" "$file"
+            [ "$SITE_KIND" = none ] || printf '%s\n' "$domain"
+        done
+}
+
+# site_has_static [Caddyfile]
+site_has_static() {
+    local domain
+    while IFS= read -r domain; do
+        site_read "$domain" "${1:-$CADDYFILE}"
+        [ "$SITE_HINT" != static ] || return 0
+    done < <(site_domains "${1:-$CADDYFILE}")
+    return 1
+}
+
+# site_label：把 site_read 的结果写成名称
+site_label() {
+    local name=站点
+    case "$SITE_HINT" in static) name=静态网站 ;; redirect) name=跳转 ;; esac
+    [ "$SITE_KIND" != broken ] || name+='（设置被手动改过）'
+    printf '%s' "$name"
+}
+
+site_broken_notice() {
+    ui_warn "$1 的设置被手动改过，脚本不敢自动改。"
+    ui_sub '请用 ecaddy caddyfile 直接修改。'
+}
+
+# site_directory_class <解析后的目录>：ok、wide 范围太大、system 系统目录、tmp
+#   末尾补上 / 再比较，/etcetera 才不会被当成 /etc
+site_directory_class() {
+    case "$1/" in
+        /usr/share/nginx/html/*|/usr/share/caddy/*|/usr/local/nginx/html/*|/usr/local/openresty/nginx/html/*|/var/www/*) printf ok ;;
+        /tmp/*|/var/tmp/*) printf tmp ;;
+        //|/home/|/var/|/opt/|/mnt/|/media/|/www/) printf wide ;;
+        /root/*|/etc/*|/proc/*|/sys/*|/dev/*|/boot/*|/run/*|/usr/*|/var/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/www/server/*) printf system ;;
+        /home/*/*/*) printf ok ;;
+        /home/*) printf wide ;;
+        *) printf ok ;;
+    esac
+}
+
+# site_directory_readable <目录>：Caddy 的运行用户能不能读；0 能，1 不能，2 判断不了
+site_directory_readable() {
+    # 用 su（不带 -）切到 root 时，PATH 里可能没有 runuser 所在的 /usr/sbin
+    local user PATH=$PATH:/usr/sbin:/sbin
+    command -v systemctl >/dev/null 2>&1 && user=$(timeout 5 systemctl show caddy -p User --value 2>/dev/null) || return 2
+    [ -n "$user" ] || return 0
+    user=$(id -un -- "$user" 2>/dev/null) || return 2
+    [ "$user" != root ] || return 0
+    command -v runuser >/dev/null 2>&1 || return 2
+    runuser -u "$user" -- test -r "$1" -a -x "$1" 2>/dev/null && return 0
+    # 分清是目录读不了，还是 runuser 自己用不了
+    runuser -u "$user" -- true 2>/dev/null || return 2
+    return 1
+}
+
+# site_directory_check <目录> <域名>：不能公开时说明原因并返回 1
+site_directory_check() {
+    local real
+    if [ ! -d "$1" ] || ! real=$(realpath -e -- "$1" 2>/dev/null); then ui_warn "没有这个目录：$1"; return 1; fi
+    case "$(site_directory_class "$real")" in
+        ok) ;;
+        wide) ui_warn '这个目录范围太大，会公开不该公开的文件。请选里面具体的网站目录。'; return 1 ;;
+        tmp) ui_warn 'Caddy 看不到 /tmp 里的文件（系统给它单独隔离了一份）。请换个目录。'; return 1 ;;
+        *) ui_warn "这里是系统目录，不能公开。建议把网站文件放到 /var/www/$2。"; return 1 ;;
+    esac
+    site_directory_readable "$1"
+    [ "$?" = 1 ] || return 0
+    ui_warn 'Caddy 没有权限读取这个目录。'
+    ui_sub "可以把文件放到 /var/www/$2，或给它读取权限。"
+    return 1
+}
+
+# site_directory_notes <目录>：不拦，只提醒
+site_directory_notes() {
+    local real link target status='' deadline=$((SECONDS + 5))
+    local -a outside=()
+    [ -e "$1/index.html" ] || ui_warn '目录里没有 index.html，打开首页会显示 404。'
+    real=$(realpath -e -- "$1" 2>/dev/null) || return 0
+    # 点开头的不会公开，不用查
+    while IFS= read -r -d '' link; do
+        if [[ "$link" == end=* ]]; then status=${link#end=}; break; fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        target=$(realpath -e -- "$link" 2>/dev/null) || continue
+        [[ "$target/" != "$real/"* ]] || continue
+        outside+=("$link → $target")
+        [ "${#outside[@]}" -lt 3 ] || { status=0; break; }
+    done < <(timeout 5 find -P "$1/" -mindepth 1 -name '.*' ! -name .well-known -prune -o -type l -print0 2>/dev/null; printf 'end=%s\0' "$?")
+    if [ "${#outside[@]}" -gt 0 ]; then
+        ui_warn '有链接指到了目录外，那些文件也会公开：'
+        for link in "${outside[@]}"; do ui_sub "${link//[[:cntrl:]]/?}"; done
+    fi
+    [ "$status" = 0 ] || ui_warn '文件太多，没有查完有没有链接指到目录外。'
+}
+
+# site_target_from <static|redirect> <输入> <域名>：整理并检查，结果放在 SITE_NEW；不能用时说明原因并返回 1
+site_target_from() {
+    local value host
+    SITE_NEW=''
+    value=$(proxy_trim "$2"; printf x); value=${value%x}
+    if [ "$1" = static ]; then
+        [[ "$value" != '~/'* || "${HOME:-}" != /* ]] || value=$HOME/${value#'~/'}
+        if [[ "$value" != /* ]]; then ui_warn '请填完整路径，例如 /var/www/site。'; return 1; fi
+        if site_text_bad "$value"; then ui_warn '目录名里有不能用的字符：引号、大括号、反斜杠。'; return 1; fi
+        # Caddy 按字面处理 ..，内核按链接处理；先按字面整理好，检查的才是 Caddy 会打开的那个目录
+        value=$(realpath -ms -- "$value") && site_directory_check "$value" "$3" || return 1
+    else
+        case "${value,,}" in http://*|https://*) host=${value%%://*}; value=${host,,}://${value#*://} ;; esac
+        if ! site_target_ok redirect "$value"; then
+            if ! site_target_ok redirect "https://x/$value"; then ui_warn '网址里有不能用的字符：空格、引号、大括号、反斜杠。'
+            else ui_warn '网址要以 http:// 或 https:// 开头，例如 https://new.example.com'; fi
+            return 1
+        fi
+        [[ ! "${value#*://}" =~ ^[^/?#]+/$ ]] || value=${value%/}
+        host=${3,,}
+        if [ "$(site_url_host "$value")" = "${host%.}" ]; then ui_warn '不能跳转到自己。'; return 1; fi
+    fi
+    SITE_NEW=$value
+}
+
+# site_domain_free <域名> <proxy|site>：能不能给它新增站点；不能时说明原因并返回 1
+#   “单独申请证书”留下的占位站点可以直接沿用
+site_domain_free() {
+    local domain=$1 use=$2 tmp note='添加后会直接沿用这张证书'
+    if [ "$use" = site ] && proxy_registry_upstream "$domain" >/dev/null; then
+        ui_warn "$domain 已经是反向代理。要换成别的用途，请先删除反代。"; return 1
+    fi
+    [ -f "$CADDYFILE" ] || return 0
+    site_read "$domain"
+    case "$SITE_KIND" in
+        static|redirect)
+            if [ "$use" = proxy ]; then ui_warn "$domain 现在是$(site_label)，请先删除它再添加反代。"
+            else ui_warn "$domain 已经是$(site_label)。"; ui_sub '要改的话，请在列表里选它。'; fi
+            return 1 ;;
+    esac
+    caddy_site_span "$CADDYFILE" "$domain" check 2>/dev/null
+    [ "$?" = 10 ] || return 0
+    tmp=$(mktemp) || return 1
+    if caddy_site_text "$CADDYFILE" "$domain" > "$tmp" && certificate_site_is_placeholder "$tmp" "$domain"; then
+        rm -f -- "$tmp"
+        [ "$use" != proxy ] || note='添加反代后会直接沿用这张证书'
+        ui_sub "这个域名之前单独申请过证书，$note。"
+        return 0
+    fi
+    rm -f -- "$tmp"
+    ui_warn "Caddyfile 里已有 $domain 的手写站点，脚本不会覆盖它。"
+    ui_sub '请先用“手动编辑配置”删除或修改那个站点，再回来添加。'
+    return 1
+}
+
+# site_apply <域名> <static|redirect> <目标> <add|replace>：replace 只换标记段，其余逐字节不变
+site_apply() {
+    local domain=$1 kind=$2 target=$3 mode=$4 work rc begin end name=静态网站 field=目录
+    [ "$kind" = static ] || { name=跳转 field=网址; }
+    work=$(mktemp -d) || return 1
+    if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
+    if PROXY_CONFIG_FILE=$work/original.registry proxy_registry_upstream "$domain" >/dev/null; then
+        ui_warn "$domain 已经是反向代理。要换成别的用途，请先删除反代。"; sudo rm -rf "$work"; return 1
+    fi
+    if ! site_section "$domain" "$kind" "$target" > "$work/section"; then
+        echo '错误：生成候选配置失败。'; sudo rm -rf "$work"; return 1
+    fi
+    if [ "$mode" = replace ]; then
+        site_read "$domain" "$work/original.caddy"
+        if [ "$SITE_KIND" != "$kind" ]; then site_broken_notice "$domain"; sudo rm -rf "$work"; return 1; fi
+        read -r begin end <<< "$SITE_SPAN"
+        caddy_replace_lines "$work/original.caddy" "$begin" "$end" < "$work/section" > "$work/candidate.caddy" ||
+            { echo '错误：生成候选配置失败。'; sudo rm -rf "$work"; return 1; }
+        printf '把 %s 的%s改为 %s\n' "$domain" "$([ "$kind" = static ] && printf 目录 || printf 跳转)" "$target" > "$work/undo-action"
+    else
+        caddy_site_span "$work/original.caddy" "$domain" check; rc=$?
+        if [ "$rc" = 10 ] && ! proxy_adopt_placeholder "$work" "$domain"; then
+            site_domain_free "$domain" site; sudo rm -rf "$work"; return 1
+        fi
+        [ "$rc" = 0 ] || [ "$rc" = 10 ] || { sudo rm -rf "$work"; return 1; }
+        if ! {
+            if [ -s "$work/candidate.caddy" ] && [ -n "$(tail -c 1 "$work/candidate.caddy")" ]; then printf '\n'; fi
+            printf '%s {\n' "$domain"
+            if [ -s "$work/policy.txt" ]; then cat -- "$work/policy.txt"; fi
+            cat -- "$work/section" && printf '}\n'
+        } >> "$work/candidate.caddy"; then
+            echo '错误：生成候选配置失败。'; sudo rm -rf "$work"; return 1
+        fi
+        printf '添加%s %s\n' "$name" "$domain" > "$work/undo-action"
+    fi
+    caddy_commit_transaction "$work" || return 1
+    if [ "$mode" = replace ]; then ui_ok "$field已更换：https://$domain → $target"
+    else ui_ok "$name已添加：https://$domain → $target"; fi
+}
+
+# site_ask_target <static|redirect> <域名>：循环读取直到合法，结果放在 SITE_NEW
+site_ask_target() {
+    local input prompt='目录：'
+    if [ "$1" = static ]; then
+        ui_sub '填服务器上的目录，例如 /var/www/site'
+        ui_sub '点开头的文件（如 .git、.env）不会公开；不显示文件列表。'
+    else
+        prompt='网址：'
+        ui_sub '例如 https://new.example.com'
+        ui_sub '网址只写到域名时，会保留访问的路径；写了路径，就都跳到那个地址。'
+    fi
+    while true; do
+        ui_read input "$prompt" || { ui_warn '输入结束，已取消。'; return 1; }
+        ! site_target_from "$1" "$input" "$2" || return 0
+    done
+}
+
+site_show_plan() {
+    printf '\n'
+    ui_group '将要生效'
+    printf '  '; ui_paint '1;96' "https://$2"; printf '  →  '; ui_paint '1' "$SITE_NEW"; printf '\n'
+    [ "$1" != static ] || site_directory_notes "$SITE_NEW"
+    printf '\n'
+}
+
+# site_wizard <static|redirect>：交互式添加
+site_wizard() {
+    local kind=$1 domain
+    if [ "$kind" = static ]; then ui_sub '访问者打开 https://你的域名 时，看到这个目录里的文件。'
+    else ui_sub '访问者打开 https://你的域名 时，跳到别的网址。'; fi
+    printf '\n'
+    proxy_read_domain || return 1
+    domain=$PROXY_DOMAIN
+    site_domain_free "$domain" site || return 1
+    proxy_dns_hint "$domain" 网站
+    printf '\n'
+    if [ "$kind" = static ]; then ui_group '第 2 步：网站目录'; else ui_group '第 2 步：跳到哪个网址'; fi
+    site_ask_target "$kind" "$domain" || return 1
+    site_show_plan "$kind" "$domain"
+    ui_confirm '确认添加？[Y/n，回车=添加]：' || return 1
+    site_apply "$domain" "$kind" "$SITE_NEW" add || return 1
+    undo_hint
+    ! certificate_copy_registered "$domain" || sync_certificates "$domain"
+    certificate_watch_domain "$domain"
+}
+
+# site_unchanged <static|redirect>
+site_unchanged() {
+    if [ "$1" = static ]; then ui_sub '目录没有变化，无需修改。'; else ui_sub '网址没有变化，无需修改。'; fi
+}
+
+# site_change <域名>：站点页的“更换目录 / 更换网址”
+site_change() {
+    local domain=$1 kind old
+    site_read "$domain"; kind=$SITE_KIND old=$SITE_TARGET
+    case "$kind" in static|redirect) ;; *) site_broken_notice "$domain"; return 1 ;; esac
+    ui_field '当前：' "https://$domain  →  $old"
+    printf '\n'
+    site_ask_target "$kind" "$domain" || return 1
+    if [ "$SITE_NEW" = "$old" ]; then site_unchanged "$kind"; return 0; fi
+    site_show_plan "$kind" "$domain"
+    ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
+    site_apply "$domain" "$kind" "$SITE_NEW" replace || return 1
+    undo_hint
+}
+
+# site_command <static|redirect> <域名> <目标>：命令行入口；同类的已经有了就更换
+site_command() {
+    local kind=$1 domain=$2 mode=add old=''
+    if ! proxy_registry_upstream "$domain" >/dev/null; then
+        site_read "$domain"
+        case "$SITE_KIND" in
+            "$kind") mode=replace old=$SITE_TARGET ;;
+            broken) site_broken_notice "$domain"; return 1 ;;
+        esac
+    fi
+    [ "$mode" = replace ] || site_domain_free "$domain" site || return 1
+    site_target_from "$kind" "$3" "$domain" || return 1
+    if [ "$SITE_NEW" = "$old" ]; then site_unchanged "$kind"; return 0; fi
+    [ "$kind" != static ] || site_directory_notes "$SITE_NEW"
+    site_apply "$domain" "$kind" "$SITE_NEW" "$mode" || return 1
+    [ "$mode" = replace ] || printf '证书由 Caddy 自动申请；查看进度：ecaddy cert ls\n'
+}
+
+# site_print_table <起始编号>
+site_print_table() {
+    local index=$1 domain text
+    while IFS= read -r domain; do
+        printf ' %3s  ' "$index"; ui_paint '1;96' "https://$domain"; printf '\n'
+        index=$((index+1))
+        site_read "$domain"
+        text=$(site_label)${SITE_TARGET:+  $SITE_TARGET}
+        proxy_auth_read "$domain"
+        case "$SITE_KIND:$PROXY_AUTH_STATE" in static:set|static:manual) text+='  需要密码' ;; esac
+        _ui_block '' '       ' '' "$text"
+    done < <(site_domains)
+}
+
+# 菜单 19；输入结束时返回 1
+site_menu() {
+    local input
+    local -a domains
+    while true; do
+        ui_page '静态网站和跳转'
+        mapfile -t domains < <(site_domains)
+        if [ "${#domains[@]}" = 0 ]; then ui_sub '还没有。'; else site_print_table 1; fi
+        printf '\n'
+        ui_item a '添加静态网站'
+        ui_item b '添加跳转'
+        ui_item 0 '返回'
+        ui_read input '输入编号管理，或选 a / b：' || return 1
+        input=$(proxy_trim "$input")
+        case "$input" in
+            a|A) ui_page '添加静态网站'; caddy_require_installed && site_wizard static ;;
+            b|B) ui_page '添加跳转'; caddy_require_installed && site_wizard redirect ;;
+            0|q|Q) return 0 ;;
+            '') continue ;;
+            *)
+                if [[ "$input" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$input))" -ge 1 ] && [ "$((10#$input))" -le "${#domains[@]}" ]; then
+                    proxy_site_menu "${domains[10#$input - 1]}"; continue
+                fi
+                ui_warn "没有选项 $input，请输入菜单里的编号。" ;;
+        esac
+        ui_pause || return 1
+    done
+}
+
+#--------------------------------------------
+# 单个站点：摘要（ecaddy info 与站点页共用）和管理页，用于反代、静态网站和跳转
+#--------------------------------------------
+# site_known <域名>：是不是脚本管理的站点；类型放在 SITE_KIND（反代为 proxy）
+site_known() {
+    if proxy_registry_upstream "$1" >/dev/null; then SITE_KIND=proxy SITE_HINT='' SITE_TARGET=''; return 0; fi
+    site_read "$1"
+    [ "$SITE_KIND" != none ]
+}
+
+# proxy_site_summary <域名>：后端（或类型、目录、网址）、证书、复制、密码各一行；证书没下来时附上原因
 proxy_site_summary() {
-    local domain=$1 name=${1,,} upstream root cert rc times expires starts copy
+    local domain=$1 name=${1,,} upstream root cert rc times expires starts copy hint=''
     name=${name%.}
-    upstream=$(proxy_registry_upstream "$domain") || return 1
-    printf '  '; ui_paint 90 '后端'; printf '  %s  ' "$upstream"
-    ui_status_paint "$(proxy_backend_status "$upstream")"; printf '\n'
+    if upstream=$(proxy_registry_upstream "$domain"); then
+        printf '  '; ui_paint 90 '后端'; printf '  %s  ' "$upstream"
+        ui_status_paint "$(proxy_backend_status "$upstream")"; printf '\n'
+    else
+        site_known "$domain" || return 1
+        hint=$SITE_HINT
+        printf '  '; ui_paint 90 '类型'; printf '  %s\n' "$(site_label)"
+        case "$SITE_KIND" in
+            static)
+                printf '  '; ui_paint 90 '目录'; printf '  %s\n' "$SITE_TARGET"
+                if [ ! -d "$SITE_TARGET" ]; then ui_warn "没有这个目录：$SITE_TARGET"
+                else
+                    site_directory_readable "$SITE_TARGET"
+                    [ "$?" != 1 ] || ui_warn 'Caddy 没有权限读取这个目录。'
+                fi ;;
+            redirect) printf '  '; ui_paint 90 '网址'; printf '  %s\n' "$SITE_TARGET" ;;
+        esac
+    fi
 
     printf '  '; ui_paint 90 '证书'; printf '  '
     rc=1
@@ -1593,28 +2050,38 @@ proxy_site_summary() {
         *) copy='暂时读不到复制设置' ;;
     esac
     printf '  '; ui_paint 90 '复制'; printf '  %s\n' "$copy"
+    [ "$hint" != redirect ] || return 0
     proxy_auth_read "$name"
     printf '  '; ui_paint 90 '密码'; printf '  %s\n' "$(proxy_auth_describe)"
 }
 
 # proxy_site_menu <域名>：站点管理页；删除成功或返回时结束
 proxy_site_menu() {
-    local domain=$1 option label
-    while proxy_registry_upstream "$domain" >/dev/null; do
+    local domain=$1 option label kind hint change skip
+    while site_known "$domain"; do
+        kind=$SITE_KIND hint=$SITE_HINT change=更换目录 skip=0
+        [ "$kind" != proxy ] || change=更换后端
+        # 跳转没有“访问密码”，后面的编号往前移一位
+        [ "$hint" != redirect ] || { change=更换网址; skip=1; }
         ui_page "$domain"
         proxy_site_summary "$domain"
         printf '\n'
-        ui_item 1 '更换后端'
-        proxy_auth_read "$domain"; label=$(proxy_auth_describe)
-        ui_item 2 '访问密码' "${label%，用户名 *}"
-        ui_item 3 '证书设置' '续签 / 复制'
-        ui_item 4 '查看日志'
-        ui_item 5 '删除站点'
+        ui_item 1 "$change"
+        if [ "$skip" = 0 ]; then
+            proxy_auth_read "$domain"; label=$(proxy_auth_describe)
+            ui_item 2 '访问密码' "${label%，用户名 *}"
+        fi
+        ui_item "$((3 - skip))" '证书设置' '续签 / 复制'
+        ui_item "$((4 - skip))" '查看日志'
+        ui_item "$((5 - skip))" '删除站点'
         ui_item 0 '返回'
         printf '\n'
         ui_read option '请选择：' || return 0
-        case "$(proxy_trim "$option")" in
-            1) ui_page '更换后端'; proxy_edit_domain "$domain" ;;
+        option=$(proxy_trim "$option"); label=$option
+        [[ ! "$option" =~ ^[2-5]$ ]] || label=$((option + skip))
+        case "$label" in
+            1) ui_page "$change"
+                if [ "$kind" = proxy ]; then proxy_edit_domain "$domain"; else site_change "$domain"; fi ;;
             2) ui_page '访问密码'; proxy_auth_menu "$domain"; [ "$?" != 3 ] || continue ;;
             3) proxy_site_certificate_menu "$domain" || continue ;;
             4) ui_page '查看日志'; certificate_show_logs "$domain" ;;
@@ -1658,7 +2125,7 @@ proxy_browse_menu() {
     while true; do
         ui_page '查看反向代理'
         show_reverse_proxies
-        mapfile -t domains < <(proxy_registry_domains)
+        mapfile -t domains < <(proxy_registry_domains; site_domains)
         if ! ui_interactive || [ "${#domains[@]}" -eq 0 ]; then ui_pause; return $?; fi
         printf '\n'
         while true; do
@@ -1709,21 +2176,22 @@ function remove_proxy_block() {
 #--------------------------------------------
 # 删除反向代理
 #   delete_reverse_proxy [域名] [ask|yes] [keep|delete|leave]
-#   没给第三个参数时询问：只删反代，或连证书一起删
+#   没给第三个参数时询问：只删反代，或连证书一起删。静态网站和跳转也用它，只是没有登记要清
 #--------------------------------------------
 function delete_reverse_proxy() {
     local target=${1:-} confirm=${2:-ask} cert_mode=${3:-} upstream answer work line lineno=0 old_line=0
-    local wanted d span begin end rule rule_rc keep_note missing=no
+    local wanted d span begin end rule rule_rc keep_note missing=no kind=proxy name=反代
     if [ -z "$target" ]; then
         proxy_pick_domain '要删除哪一个' || return 1
         target=$PROXY_PICKED
     fi
     if ! upstream=$(proxy_registry_upstream "$target"); then
-        echo "错误：没有找到这个反代：$target"; return 1
+        if ! site_known "$target"; then echo "错误：没有找到这个反代：$target"; return 1; fi
+        kind=site name=站点 upstream=${SITE_TARGET:-$(site_label)}
     fi
     printf '\n'; ui_field '将删除：' "https://$target  →  $upstream"
     rule=$(certificate_automation_read "$target" 2>/dev/null); rule_rc=$?
-    if proxy_site_missing "$target"; then
+    if [ "$kind" = proxy ] && proxy_site_missing "$target"; then
         missing=yes
         ui_warn 'Caddyfile 里已经没有这个站点，只清掉登记。'
         [ "$cert_mode" = delete ] || cert_mode=leave
@@ -1737,7 +2205,7 @@ function delete_reverse_proxy() {
                 0:*) keep_note='证书保留，自动续签仍是关闭的' ;;
                 *) keep_note='证书文件留着，但不再续签' ;;
             esac
-            ui_item 1 '只删反代' "$keep_note"
+            ui_item 1 "只删$name" "$keep_note"
             ui_item 2 '连证书一起删' '同时清理 Caddy 里的证书文件'
             ui_item 0 '取消'
             ui_read answer '请选择：' || { ui_warn '输入结束，已取消。'; return 1; }
@@ -1761,8 +2229,15 @@ function delete_reverse_proxy() {
         d=${line%% -> *}; d=${d,,}; d=${d%.}
         if [ "$d" = "$wanted" ]; then old_line=$lineno; break; fi
     done < "$work/original.registry"
-    if [ "$old_line" = 0 ]; then
+    if [ "$kind" = proxy ] && [ "$old_line" = 0 ]; then
         echo "错误：注册表里没有 $target，未改动。"; sudo rm -rf "$work"; return 1
+    fi
+    if [ "$kind" = site ]; then
+        # 确认期间可能已经换成别的站点
+        site_read "$target" "$work/original.caddy"
+        if [ "$SITE_KIND" = none ] || [ "$old_line" != 0 ] || [ "${SITE_TARGET:-$(site_label)}" != "$upstream" ]; then
+            echo "错误：配置刚刚被改过，未改动，请重试。"; sudo rm -rf "$work"; return 1
+        fi
     fi
     if [ "$missing" = yes ]; then
         # 确认期间站点又被加了回来时不能只删登记
@@ -1788,15 +2263,16 @@ function delete_reverse_proxy() {
     elif ! remove_proxy_block "$target" "$work/original.caddy" "$work/candidate.caddy"; then
         echo "错误：未能安全删除目标（站点写法较复杂），配置和注册表未改动。"; sudo rm -rf "$work"; return 1
     fi
-    if ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
+    if [ "$kind" = proxy ] && ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
         echo "错误：生成候选注册表失败。"; sudo rm -rf "$work"; return 1
     fi
     # 连证书一起删时不留撤销记录：反代能退回来，证书退不回来
     [ "$cert_mode" = delete ] || printf '删除 %s\n' "$target" > "$work/undo-action"
     caddy_commit_transaction "$work" || return 1
-    ui_ok "反向代理删除成功：https://$target"
+    if [ "$kind" = proxy ]; then ui_ok "反向代理删除成功：https://$target"
+    else ui_ok "站点删除成功：https://$target"; fi
     case "$cert_mode" in
-        keep) ui_sub "证书已保留，Caddy 会继续为 $target 自动续签；以后再添加反代会直接沿用。" ;;
+        keep) ui_sub "证书已保留，Caddy 会继续为 $target 自动续签；以后再添加${name}会直接沿用。" ;;
         delete) certificate_remove "$target" yes || return 1 ;;
         *) ui_sub "如果这个域名的证书也不要了：证书管理 → 删除证书。" ;;
     esac
@@ -1880,6 +2356,7 @@ backup_now() {
     backup_create "$output" || { ui_warn '备份没有成功。'; return 1; }
     ui_ok "已备份：$output"
     ui_sub '不含证书；备份里可能有密码或私钥，不要发给别人。'
+    ! site_has_static || ui_sub '不含网站文件，请自己备份目录。'
 }
 
 #--------------------------------------------
@@ -2068,7 +2545,7 @@ restore_fail() {
 # restore_from <备份文件> [yes]
 restore_from() (
     umask 077
-    local source=$1 confirm=${2:-ask} answer backup count created mode message code domain root rule missing=no running=no
+    local source=$1 confirm=${2:-ask} answer backup count sites created mode message code domain root rule missing=no running=no
     local RESTORE_WORK='' RESTORE_KEEP=no RESTORE_TEMP='' RESTORE_RELOADED=no RESTORE_LOCK_A RESTORE_LOCK_B
     local -a RESTORE_LOG=() RESTORE_PUT=() RESTORE_GONE=()
     local broken='这份备份不完整或被改过，没有恢复。'
@@ -2093,6 +2570,9 @@ restore_from() (
     count=$(PROXY_CONFIG_FILE=$RESTORE_WORK/files$PROXY_CONFIG_FILE proxy_registry_domains | wc -l)
     backup=$(backup_default_path)
     printf '  备份时间：%s\n  反代：%s 个\n' "$(date -d "$created" '+%F %H:%M:%S')" "$count"
+    sites=$(site_domains "$RESTORE_WORK/files$CADDYFILE" | wc -l)
+    [ "$sites" = 0 ] || printf '  静态网站和跳转：%s 个\n' "$sites"
+    ! site_has_static "$RESTORE_WORK/files$CADDYFILE" || ui_sub '不含网站文件，请自己备份目录。'
     ui_warn '会替换现在的 Caddyfile、反代登记、续签和复制设置'
     ui_field '现在的配置会先备份到' "$backup"
     if [ "$confirm" != yes ]; then
@@ -2124,10 +2604,11 @@ restore_from() (
     trap - INT TERM HUP PIPE
 
     ui_ok "已恢复 $count 个反代。"
+    [ "$sites" = 0 ] || ui_sub "静态网站和跳转：$sites 个"
     root=$(certificate_storage_root 2>/dev/null) && while IFS= read -r domain; do
         certificate_select_pair "$root" "$domain" >/dev/null 2>&1
         [ "$?" != 2 ] || { missing=yes; break; }
-    done < <(proxy_registry_domains)
+    done < <(proxy_registry_domains; site_domains)
     [ "$missing" = no ] || ui_sub '没有证书的域名会自动重新申请，通常几十秒。'
     [ "$running" = yes ] || ui_sub 'Caddy 没有在运行，启动后生效：ecaddy restart'
     # 它自己要拿同步锁，所以放在放锁之后；没装好不影响已经恢复的配置
@@ -2509,6 +2990,7 @@ certificate_available_domains() {
                 printf '%s\n' "$domain"
             done < "$PROXY_CONFIG_FILE"
         fi
+        site_domains
         if [ "$with_logs" = yes ] && certificate_safe_file "$CERT_STATE_DIR/sync.log"; then
             awk 'match($0, /\[[^]]+\]/) {print substr($0, RSTART+1, RLENGTH-2)}' "$CERT_STATE_DIR/sync.log" |
                 while IFS= read -r domain; do
@@ -2583,6 +3065,7 @@ MAIN_MENU=(
     '2|查看反向代理|列表与后端状态'
     '3|修改反向代理|只换后端，证书不变'
     '4|删除反向代理|可选保留或删除证书'
+    '19|静态网站和跳转|打开目录里的文件 / 跳到别的网址'
     '证书'
     '5|证书管理|申请 / 删除 / 续签 / 复制'
     'Caddy 服务'
@@ -2629,18 +3112,20 @@ show_menu_items() {
 }
 
 show_menu() {
-    local caddy_status count state color cols width narrow=no
+    local caddy_status count sites state color cols width narrow=no
     caddy_status=$(systemctl is-active caddy 2>/dev/null)
-    count=$(proxy_registry_domains 2>/dev/null | wc -l)
+    count="反代 $(proxy_registry_domains 2>/dev/null | wc -l) 个"
+    sites=$(site_domains 2>/dev/null | wc -l)
+    [ "$sites" = 0 ] || count+="   网站 $sites 个"
     ui_page ''
     _ui_cols cols
     if [ -t 1 ] && [ "$cols" -lt 60 ]; then narrow=yes; else ui_header 'Caddy 一键部署与管理'; fi
     if [ "$caddy_status" = active ]; then color=32 state='● 运行中'
     elif check_caddy_installed; then color=33 state='○ 未运行'
     else color=33 state='○ 未安装'; fi
-    printf '  Caddy '; ui_paint "$color" "$state"; ui_paint 90 "   反代 ${count} 个"
+    printf '  Caddy '; ui_paint "$color" "$state"; ui_paint 90 "   $count"
     # 一行放不下时版本挪到下一行
-    _ui_width "  Caddy $state   反代 ${count} 个   脚本版本：$SCRIPT_VERSION" width
+    _ui_width "  Caddy $state   $count   脚本版本：$SCRIPT_VERSION" width
     if [ -t 1 ] && [ "$width" -gt "$cols" ]; then printf '\n  '; else printf '   '; fi
     ui_say 90 "脚本版本：$SCRIPT_VERSION"
     if [ "$narrow" = no ] && [ -n "${ECADDY_BIN:-}" ] && [ -x "$ECADDY_BIN" ]; then ui_sub '命令行用法：ecaddy -h'; fi
@@ -4415,6 +4900,19 @@ certificate_remove() {
             *) ui_sub '已取消，未改动。'; return 1 ;;
         esac
     fi
+    site_read "$domain"
+    if [ "$SITE_KIND" != none ]; then
+        answer=站点
+        case "$SITE_HINT" in static) answer=静态网站 ;; redirect) answer=跳转 ;; esac
+        ui_warn "$domain 还有$answer在使用这张证书。"
+        ui_sub '只删证书的话，Caddy 会立刻为它重新申请。要不再使用这个域名，请把站点一起删除。'
+        [ "$confirm" != yes ] || { echo "错误：$domain 仍有$answer，未删除证书。"; return 1; }
+        ui_read answer '连同站点一起删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
+        case "${answer,,}" in
+            y|yes) delete_reverse_proxy "$domain" yes delete; return $? ;;
+            *) ui_sub '已取消，未改动。'; return 1 ;;
+        esac
+    fi
     if [ -f "$CADDYFILE" ]; then
         caddy_site_span "$CADDYFILE" "$domain" check 2>/dev/null; rc=$?
         if [ "$rc" = 10 ]; then
@@ -4495,6 +4993,7 @@ certificate_known_domains() {
     local -a cands=()
     {
         proxy_registry_domains | sed 's/$/\t反代/'
+        site_domains | while IFS= read -r domain; do site_read "$domain"; printf '%s\t%s\n' "$domain" "$(site_label)"; done
         certificate_placeholder_domains | sed 's/$/\t仅证书（未反代）/'
         certificate_automation_domains 2>/dev/null | sed 's/$/\t有续签设置/'
         if root=$(certificate_storage_root 2>/dev/null); then
@@ -4507,7 +5006,7 @@ certificate_known_domains() {
 certificate_remove_menu() {
     local input index=0 line domain
     local -a domains=()
-    ui_sub '用于：域名填错了、或者不再使用的证书。还在反代的域名会提示一起删除反代。'
+    ui_sub '用于：域名填错了、或者不再使用的证书。还在用的域名会提示一起删除站点。'
     printf '\n'
     while IFS=$'\t' read -r domain line; do
         [ -n "$domain" ] || continue
@@ -5329,6 +5828,22 @@ EOF
   ecaddy edit app.example.com 3001
 EOF
         ;;
+    static)
+        cat <<'EOF'
+用法：ecaddy static <你的域名> <目录>
+打开这个目录里的文件。已经添加过就更换目录。
+点开头的文件（如 .git、.env）不会公开；不显示文件列表。
+例：ecaddy static www.example.com /var/www/site
+EOF
+        ;;
+    redirect)
+        cat <<'EOF'
+用法：ecaddy redirect <你的域名> <网址>
+访问这个域名时跳到别的网址。已经添加过就更换网址。
+网址只写到域名时，会保留访问的路径；写了路径，就都跳到那个地址。
+例：ecaddy redirect old.example.com https://new.example.com
+EOF
+        ;;
     rm)
         cat <<'EOF'
 用法：ecaddy rm <你的域名> [--keep-cert | --delete-cert] [-y]
@@ -5509,6 +6024,10 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   auth <你的域名>                给网站加访问密码，或用 --off 取消
   undo                           撤销最近一次添加、修改、删除或密码改动
 
+静态网站和跳转：
+  static <你的域名> <目录>       打开这个目录里的文件；已经添加过就更换目录
+  redirect <你的域名> <网址>     访问时跳到这个网址；已经添加过就更换网址
+
   <你的域名>  访问者在浏览器里输入的地址（已解析到本机），不带 http:// 和端口
   <后端>      被反代的服务：3000（本机端口）、192.168.1.10:8080、https://example.org
 
@@ -5594,12 +6113,13 @@ ecaddy_need_caddy() {
 
 # ecaddy_domain_arg <命令> <输入>：整理域名，失败时给出原因
 ecaddy_domain_arg() {
-    local out
+    local out what=后端
     [ -n "${2:-}" ] || { ecaddy_usage_error "$1" '缺少域名。'; return 2; }
     if ! out=$(proxy_normalize_domain "$2"); then
         out=${out#错误：}
         # 交互向导里的“下一步”在命令行中是第二个参数
-        out=${out//后端端口在下一步填/后端写在第二个参数，顺序是：ecaddy $1 <你的域名> <后端>}
+        case "$1" in static) what=目录 ;; redirect) what=网址 ;; esac
+        out=${out//后端端口在下一步填/${what}写在第二个参数，顺序是：ecaddy $1 <你的域名> <$what>}
         certificate_error "$out"; return 1
     fi
     printf '%s\n' "$out"
@@ -5643,10 +6163,22 @@ ecaddy_cli() {
                 apply_reverse_proxy "$domain" "$backend" || return 1
                 printf '证书由 Caddy 自动申请；查看进度：ecaddy cert ls\n'
             else
+                site_known "$domain"
+                case "$SITE_KIND:$SITE_HINT" in
+                    proxy:*|none:*) ;;
+                    *:redirect) certificate_error "$domain 是跳转，请用：ecaddy redirect $domain <网址>"; return 1 ;;
+                    *) certificate_error "$domain 是静态网站，请用：ecaddy static $domain <目录>"; return 1 ;;
+                esac
                 proxy_registry_upstream "$domain" >/dev/null || { certificate_error "$domain 还没有反代，添加请用：ecaddy add"; return 1; }
                 ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
                 apply_reverse_proxy "$domain" "$backend" replace
             fi ;;
+        static|redirect)
+            arg=目录; [ "$command" = static ] || arg=网址
+            [ "${#args[@]}" = 2 ] || { ecaddy_usage_error "$command" "需要两个参数：<你的域名> <$arg>。"; return 2; }
+            ecaddy_need_caddy || return 1
+            domain=$(ecaddy_domain_arg "$command" "${args[0]}") || return $?
+            site_command "$command" "$domain" "${args[1]}" ;;
         rm|del|delete|remove)
             [ "${#args[@]}" = 1 ] || { ecaddy_usage_error rm '需要一个参数：<你的域名>。'; return 2; }
             domain=$(ecaddy_domain_arg rm "${args[0]}") || return $?
@@ -5658,7 +6190,7 @@ ecaddy_cli() {
         info)
             [ "${#args[@]}" = 1 ] || { ecaddy_usage_error info '需要一个参数：<你的域名>。'; return 2; }
             domain=$(ecaddy_domain_arg info "${args[0]}") || return $?
-            proxy_registry_upstream "$domain" >/dev/null || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            site_known "$domain" || { certificate_error "没有找到这个反代：$domain"; return 1; }
             proxy_site_summary "$domain" ;;
         auth)
             local user='' off=no
@@ -5680,7 +6212,7 @@ ecaddy_cli() {
                 [ ! -t 0 ] || { ecaddy_usage_error auth '请在终端里直接运行，或从标准输入传入密码。'; return 2; }
             fi
             ecaddy_need_caddy || return 1
-            proxy_registry_upstream "$domain" >/dev/null || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            site_known "$domain" || { certificate_error "没有找到这个反代：$domain"; return 1; }
             if [ "$off" = yes ]; then proxy_auth_off "$domain"
             elif [ -n "$user" ]; then
                 if arg=$(proxy_auth_user_problem "$user"); then certificate_error "$arg"; return 1; fi
@@ -5807,7 +6339,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info auth undo doctor backup restore cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info auth undo doctor backup restore cert status restart reload check logs caddyfile install update version help static redirect
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
@@ -5924,6 +6456,29 @@ doctor_check_registry() {
     elif [ "$clean" = yes ]; then doctor_good "反代登记和配置一致（${#DOCTOR_DOMAINS[@]} 个）"; fi
 }
 
+# 静态网站和跳转不在登记里；它们也要查解析和证书，静态网站另查目录
+doctor_check_sites() {
+    local domain seen=0 clean=yes
+    while IFS= read -r domain; do
+        [[ " ${DOCTOR_DOMAINS[*]} " != *" $domain "* ]] || continue
+        DOCTOR_DOMAINS+=("$domain")
+        site_read "$domain"
+        [ "$SITE_HINT" = static ] || continue
+        seen=1
+        if [ "$SITE_KIND" = broken ]; then clean=no; doctor_skip "$domain 的目录（设置被手动改过）"; continue; fi
+        if [ ! -d "$SITE_TARGET" ]; then
+            clean=no; doctor_bad "$domain 的目录不见了：$SITE_TARGET" "ecaddy info $domain"; continue
+        fi
+        site_directory_readable "$SITE_TARGET"
+        case "$?" in
+            0) ;;
+            1) clean=no; doctor_bad "$domain 的目录 Caddy 读不了：$SITE_TARGET" "ecaddy info $domain" ;;
+            *) clean=no; doctor_skip "$domain 的目录 Caddy 能不能读（查不到它用哪个用户运行）" ;;
+        esac
+    done < <(site_domains)
+    [ "$seen" = 0 ] || [ "$clean" = no ] || doctor_good '网站目录都正常'
+}
+
 doctor_check_ports() {
     local running=$1 sockets port state clean=yes hint
     if ! command -v ss >/dev/null 2>&1 || ! sockets=$(timeout 5 ss -Hltnp 2>/dev/null); then
@@ -5967,8 +6522,10 @@ doctor_check_dns() {
 doctor_check_backends() {
     local i clean=yes
     local -a results
+    # 只有反代有后端；DOCTOR_DOMAINS 后面还接着静态网站和跳转
+    [ "${#DOCTOR_UPSTREAMS[@]}" -gt 0 ] || return 0
     mapfile -t results < <(doctor_each doctor_probe_backend "${DOCTOR_UPSTREAMS[@]}")
-    for i in "${!DOCTOR_DOMAINS[@]}"; do
+    for i in "${!DOCTOR_UPSTREAMS[@]}"; do
         case "${results[i]}" in
             运行中|可达) ;;
             未运行|不可达) clean=no; doctor_bad "${DOCTOR_DOMAINS[i]} 的后端没有响应：${DOCTOR_UPSTREAMS[i]}" '先确认这个服务在运行' ;;
@@ -6058,6 +6615,7 @@ doctor() {
         elif grep -rqsF '{$' "$CADDY_CONFIG_DIR"; then doctor_skip 'Caddyfile（里面用到了环境变量，这里读不到它们的值）'
         else doctor_bad 'Caddyfile 有错误，改动不会生效' 'ecaddy check 查看哪里错了'; fi
         doctor_check_registry
+        doctor_check_sites
         doctor_check_ports "${running:-unknown}"
         DOCTOR_ROOT=$(certificate_storage_root 2>/dev/null) || DOCTOR_ROOT=''
         if [ "${#DOCTOR_DOMAINS[@]}" -gt 0 ]; then
@@ -6138,6 +6696,7 @@ while true; do
         16) ui_page '体检'; doctor ;;
         17) backup_menu || break; continue ;;
         18) ui_page '撤销上次改动'; undo_last ;;
+        19) site_menu || break; continue ;;
         0|q|Q) printf '退出脚本。\n'; exit 0 ;;
         '') continue ;;
         *) ui_page '选项提示'; ui_warn "没有选项 $opt，请输入菜单里的编号。" ;;

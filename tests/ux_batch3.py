@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Isolated Linux acceptance for the port hint, static sites, redirects, adoption and the main menu."""
 import argparse
+import base64
 from pathlib import Path
 import re
+import shlex
+import socket
+import ssl
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True
 from ux_batch1 import Suite, add_site, check, columns, copying  # noqa: E402
-from ux_batch2 import sockets  # noqa: E402
+from ux_batch2 import (LOCAL, PASSWORD, auth, auth_block, diff, doctor, exact, healthy, policy_block, proxy, restore, running_caddy,  # noqa: E402
+                       served, sockets, wait)
 
 
 # M: the main menu.
 LABELS = {1: '添加反向代理', 2: '查看反向代理', 3: '修改反向代理', 4: '删除反向代理', 5: '证书管理', 6: '服务状态', 7: '重启 Caddy',
           8: '日志查看', 9: '手动编辑 Caddyfile', 10: '安装 Caddy', 11: '依赖检测与安装', 12: '日志轮转设置', 13: '检查 / 更新脚本',
-          14: '卸载 Caddy', 15: '依赖卸载', 16: '体检', 17: '备份与恢复', 18: '撤销上次改动', 0: '退出'}
+          14: '卸载 Caddy', 15: '依赖卸载', 16: '体检', 17: '备份与恢复', 18: '撤销上次改动', 19: '静态网站和跳转', 0: '退出'}
 GROUPS = ['反向代理', '证书', 'Caddy 服务', '检查与恢复', '安装与维护']
 RULE = '  ' + '─' * 42
 NARROW = '''  1 添加反向代理       2 查看反向代理
   3 修改反向代理       4 删除反向代理
+ 19 静态网站和跳转
 
   5 证书管理
 
@@ -271,6 +277,696 @@ def incomplete_sections(c):
                 check(p.returncode != 0 and c.config.read_bytes() == data.encode(), new, p)
 
 
+# K: static sites and redirects live in the Caddyfile only; the registry keeps listing proxies.
+def static(path, domain='alpha.test'):
+    return (f'    # easy-caddy-site-begin {domain} static\n    root * "{path}"\n    @easy_caddy_hidden {{\n        path */.*\n'
+            f'        not path /.well-known/*\n    }}\n    error @easy_caddy_hidden 404\n    file_server\n    # easy-caddy-site-end {domain}\n')
+
+
+def redirect(url, domain='alpha.test'):
+    return f'    # easy-caddy-site-begin {domain} redirect\n    redir {url}\n    # easy-caddy-site-end {domain}\n'
+
+
+def web(c, name='site'):
+    """A directory with a start page. Sites under /tmp are refused, so the fixture's srv/ poses as /srv when it is resolved."""
+    c.tool('realpath', '[ "$1" = -e ] || exec /usr/bin/realpath "$@"\nout=$(/usr/bin/realpath "$@") || exit 1\n'
+           'case "$out" in "$UX_ROOT"/srv*) out=${out#"$UX_ROOT"};; esac\nprintf "%s\\n" "$out"')
+    path = c.root / 'srv' / name
+    path.mkdir(parents=True, exist_ok=True)
+    (path / 'index.html').write_text('start ' + name)
+    return path
+
+
+def unchanged(c, before, *detail):
+    check(exact(c) == before, 'nothing may change', diff(before, exact(c)), *detail)
+
+
+def mixed(c):
+    """One of everything: proxy, static site, redirect, certificate-only site and a handwritten one."""
+    c.tool('curl', 'exit 0')
+    c.registry.write_text(f'proxy.test -> {LOCAL}\n')
+    c.config.write_text(c.config.read_text() + 'proxy.test {\n' + proxy(LOCAL) + '}\nstatic.test {\n' + static(web(c), 'static.test') + '}\nold.test {\n'
+                        + redirect('https://new.example.com{uri}', 'old.test') + '}\nhand.test {\n    reverse_proxy 127.0.0.1:18099 127.0.0.1:18098\n}\nonly.test {\n'
+                        + policy_block('only.test') + '    respond "This host is managed for certificate issuance." 404\n}\n')
+
+
+# The text that is written, and reading it back.
+READ = 'site_read alpha.test; printf "%s|%s|%s\\n" "$SITE_KIND" "$SITE_TARGET" "$(site_label)"'
+CHANGED = '（设置被手动改过）'
+
+
+def section_text(c):
+    for kind, target, wanted in [('static', '/srv/a b/中文', static('/srv/a b/中文')), ('redirect', 'https://new.example.com', redirect('https://new.example.com{uri}')),
+                                 ('redirect', 'http://new.example.com:8080', redirect('http://new.example.com:8080{uri}')),
+                                 ('redirect', 'https://new.example.com/a/', redirect('https://new.example.com/a/')), ('redirect', 'https://new.example.com?x=1', redirect('https://new.example.com?x=1')),
+                                 ('redirect', 'https://new.example.com#top', redirect('https://new.example.com#top'))]:
+        p = c.call(f'site_section alpha.test {kind} {shlex.quote(target)}')
+        check(p.returncode == 0 and p.stdout == wanted, target, p)
+        text = 'alpha.test {\n' + wanted + '    encode gzip\n}\n'
+        for change in [lambda: None, lambda: fmt_only(c), lambda: crlf(c)]:
+            c.config.write_text(c.config.read_text().split('alpha.test {')[0] + text)
+            change()
+            p = c.call(READ)
+            check(p.stdout == f'{kind}|{target}|{"静态网站" if kind == "static" else "跳转"}\n', target, p, c.config.read_text())
+
+
+def fmt_only(c):
+    subprocess.run([str(c.suite.caddy), 'fmt', '--overwrite', str(c.config)], check=True, capture_output=True, timeout=20)
+
+
+SPACES = ['\u0085', '\u00a0', '\u1680', *map(chr, range(0x2000, 0x200b)), '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', ' ', '\t']
+
+
+def section_refuses(c):
+    """The generator itself refuses, whoever calls it."""
+    evil = ['\n    respond "x"', '\r', '}', '{', '"', '\\', '`', '{env.HOME}', '\x7f']
+    for kind, base in [('static', '/srv/a'), ('redirect', 'https://new.example.com/a')]:
+        for part in evil + (SPACES if kind == 'redirect' else ['\u0085']):
+            p = c.call(f'site_section alpha.test {kind} {shlex.quote(base + part + "z")}')
+            check(p.returncode == 1 and not p.stdout, kind, repr(part), p)
+    for kind, target in [('static', 'srv/a'), ('static', ''), ('redirect', 'ftp://x'), ('redirect', 'https://'), ('redirect', 'https://:80/'), ('redirect', 'https:///x'),
+                         ('redirect', 'https://user@/x'), ('redirect', '/x'), ('other', '/srv/a')]:
+        p = c.call(f'site_section alpha.test {kind} {shlex.quote(target)}')
+        check(p.returncode == 1 and not p.stdout, kind, target, p)
+    p = c.call('site_section "alpha.test {" static /srv/a')
+    check(p.returncode == 1 and not p.stdout, p)
+
+
+def section_changed(c):
+    """Anything that is not exactly what the script writes is shown, never edited."""
+    path = web(c)
+    head = c.config.read_text()
+    good = static(path)
+    broken = [good.replace('    file_server\n', '    file_server browse\n'), good.replace('error @easy_caddy_hidden 404\n', 'error @easy_caddy_hidden 403\n'), good.replace('        path */.*\n', ''),
+              good.replace('    # easy-caddy-site-end alpha.test\n', ''), good.replace('    # easy-caddy-site-begin alpha.test static\n', ''), good + good,
+              good.replace(' static\n', ' other\n'), good.replace(' static\n', '\n'), good.replace(' static\n', ' redirect\n'), good.replace(f'"{path}"', str(path)),
+              good.replace(f'"{path}"', '"{env.HOME}"'), '    handle {\n' + good + '    }\n', redirect('https://new.example.com'), redirect('https://new.example.com/a{uri}'),
+              redirect('https://new.example.com{uri} 301')]
+    for body in broken:
+        c.config.write_text(head + 'alpha.test {\n' + body + '}\n')
+        before = exact(c)
+        p = c.call(READ)
+        check(p.stdout.startswith('broken||') and CHANGED in p.stdout, body, p)
+        check(c.call('site_domains').stdout == 'alpha.test\n', body)
+        p = c.cli('info', 'alpha.test')
+        check(p.returncode == 0 and CHANGED in p.stdout, p)
+        for args in [('static', 'alpha.test', web(c, 'other')), ('redirect', 'alpha.test', 'https://b.example.com'), ('auth', 'alpha.test', '--user', 'me')]:
+            p = c.cli(*args, stdin=PASSWORD + '\n')
+            check(p.returncode == 1 and '  ! alpha.test 的设置被手动改过，脚本不敢自动改。\n  请用 ecaddy caddyfile 直接修改。\n' in p.stdout, args, p)
+        unchanged(c, before, body)
+    # Deleting is still possible.
+    p = c.cli('rm', 'alpha.test', '-y')
+    check(p.returncode == 0 and c.config.read_text() == head and '✓ 站点删除成功：https://alpha.test\n' in p.stdout, p)
+    # Not a site of its own: a shared block cannot be edited or listed as intact.
+    c.config.write_text(head + 'alpha.test, www.alpha.test {\n' + good + '}\n')
+    check(c.call(READ).stdout.startswith('broken|'), 'shared block')
+    # Markers of another name, a comment elsewhere, or no such site.
+    c.config.write_text(head + '# easy-caddy-site-begin alpha.test static\nbeta.test {\n    respond "x"\n}\n')
+    check(c.call(READ).stdout.startswith('none|') and not c.call('site_domains').stdout, 'comment outside a site')
+
+
+# Which directories may be opened to the public.
+WIDE = '这个目录范围太大，会公开不该公开的文件。请选里面具体的网站目录。'
+SYSTEM = '这里是系统目录，不能公开。建议把网站文件放到 /var/www/alpha.test。'
+TEMPORARY = 'Caddy 看不到 /tmp 里的文件（系统给它单独隔离了一份）。请换个目录。'
+
+
+def directory_table(c):
+    table = {'wide': '/ /home /home/a /var /opt /mnt /media /www', 'tmp': '/tmp /tmp/x /var/tmp /var/tmp/x/y',
+             'system': '/root /root/x /etc /etc/caddy /proc /sys/x /dev /boot /run /run/x /bin /sbin /lib /lib64 /usr /usr/share /usr/share/nginx /usr/share/doc /usr/local/x '
+                       '/usr/share/nginx/htmlx /var/lib /var/lib/x /var/log /var/backups /var/wwwx /var/cache /var/spool/x /www/server /www/server/x',
+             'ok': '/srv /srv/x /home/a/www /home/a/b/c /var/www /var/www/x /opt/x /mnt/disk /media/x /www/site /www/serverx /usr/share/nginx/html /usr/share/nginx/html/x '
+                   '/usr/share/caddy /usr/local/nginx/html /usr/local/openresty/nginx/html/x /etcetera /usrdata /variety /rooted /tmpfiles /homes /data'}
+    pairs = [(path, kind) for kind, paths in table.items() for path in paths.split()]
+    p = c.call('for x in ' + ' '.join(x for x, _ in pairs) + '; do printf "%s %s\\n" "$x" "$(site_directory_class "$x")"; done')
+    check(p.stdout == ''.join(f'{x} {y}\n' for x, y in pairs), [x for x in p.stdout.split('\n') if x and tuple(x.split()) not in pairs])
+
+
+def directory_refused(c):
+    good = web(c)
+    links = c.root / 'srv/links'
+    links.mkdir()
+    for name, target in {'etc': '/etc', 'home': '/home', 'usr': '/usr/share', 'log': '/var/log', 'dangling': '/nowhere', 'file': good / 'index.html', 'loop': links / 'loop'}.items():
+        (links / name).symlink_to(target)
+    before = exact(c)
+    inside = str(links)
+    for path, reason in [('/nowhere', '没有这个目录：/nowhere'), (good / 'index.html', f'没有这个目录：{good}/index.html'), (inside + '/dangling', f'没有这个目录：{inside}/dangling'),
+                         (inside + '/file', f'没有这个目录：{inside}/file'), (inside + '/loop', f'没有这个目录：{inside}/loop'), ('/', WIDE), ('/home', WIDE), ('/home/', WIDE), ('/var', WIDE), ('/opt', WIDE), (inside + '/home', WIDE),
+                         ('/etc', SYSTEM), ('/etc/', SYSTEM), ('/usr/share', SYSTEM), ('/var/lib', SYSTEM), (inside + '/etc', SYSTEM), (inside + '/usr', SYSTEM), (inside + '/log', SYSTEM), (inside + '/etc/ssl', SYSTEM),
+                         ('/tmp', TEMPORARY), (c.root / 'config', TEMPORARY), ('/var/tmp', TEMPORARY), ('site', '请填完整路径，例如 /var/www/site。'), ('./site', '请填完整路径，例如 /var/www/site。'),
+                         ('~other/site', '请填完整路径，例如 /var/www/site。'), ('', '请填完整路径，例如 /var/www/site。'),
+                         *[(str(good) + x, '目录名里有不能用的字符：引号、大括号、反斜杠。') for x in ['\n}\nevil.test {\n    respond "x"', '"', '{env.HOME}', '}', '\\', '`', '\tx']]]:
+        p = c.cli('static', 'alpha.test', path)
+        check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '✓' not in p.stdout, repr(path), p)
+        unchanged(c, before, path)
+        if '\n' not in str(path):
+            p = c.call('site_wizard static', f'alpha.test\n{path}\n')
+            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '将要生效' not in p.stdout, repr(path), p)
+            unchanged(c, before, path)
+
+
+def directory_accepted(c):
+    head = c.config.read_text()
+    site = web(c, 'with space/中文 目录')
+    (c.root / 'srv/current').symlink_to(site)
+    c.env['HOME'] = str(c.root / 'srv')
+    for given, written in [(str(site), site), (str(site) + '///', site), (str(c.root / 'srv/current'), c.root / 'srv/current'), ('~/current/', c.root / 'srv/current'),
+                           (str(site) + '/../中文 目录/.', site), ('  ' + str(site) + ' ', site)]:
+        c.config.write_text(head)
+        p = c.cli('static', 'alpha.test', given)
+        check(p.returncode == 0 and c.config.read_text() == head + 'alpha.test {\n' + static(written) + '}\n', given, p, c.config.read_text())
+        check(f'  ✓ 静态网站已添加：https://alpha.test → {written}\n' in p.stdout and not c.registry.read_text(), p)
+        adapts(c)
+
+
+def directory_dots(c):
+    """Caddy resolves ".." by name, the kernel follows links first. What is checked must be what Caddy opens."""
+    deep = web(c, 'one/two/three')
+    (c.root / 'srv/one/etc').mkdir()
+    link = c.root / 'link'
+    link.symlink_to(deep)
+    # Through the link this is srv/one/etc; by name it is <root>/../etc... here: the directory "config" next to the link.
+    (c.root / 'srv/one/two/config').mkdir()
+    given = f'{link}/../config'
+    check(Path(given).resolve() == c.root / 'srv/one/two/config', 'the kernel sees the harmless one')
+    before = exact(c)
+    p = c.cli('static', 'alpha.test', given)
+    check(p.returncode == 1 and TEMPORARY in p.stdout, p)
+    unchanged(c, before)
+    # The same with the real /etc: enough ".." to leave through the name.
+    up = '/..' * (len(c.root.parts))
+    p = c.cli('static', 'alpha.test', f'{link}{up}/etc')
+    check(p.returncode == 1 and SYSTEM in p.stdout, p)
+    unchanged(c, before)
+    # Written by name when it is fine, so both agree.
+    (c.root / 'srv/link').symlink_to(deep)
+    web(c, 'plain')
+    p = c.cli('static', 'alpha.test', f'{c.root}/srv/link/../plain')
+    check(p.returncode == 0 and static(c.root / 'srv/plain') in c.config.read_text(), p)
+
+
+def open_up(c):
+    """Let other users reach the fixture's directories."""
+    for path in [c.suite.out, c.root, c.root / 'srv']:
+        path.chmod(0o711)
+
+
+def directory_permission(c):
+    path = web(c)
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/service.trace"\ncase "$1" in show) case "$*" in *MainPID*) echo 0;; *User*) cat "$UX_ROOT/user";; esac;; is-active) echo active;; esac')
+    user = c.root / 'user'
+    refused = '  ! Caddy 没有权限读取这个目录。\n  可以把文件放到 /var/www/alpha.test，或给它读取权限。\n'
+    before = exact(c)
+    user.write_text('nobody\n')
+    p = c.cli('static', 'alpha.test', path)     # a parent directory is closed
+    check(p.returncode == 1 and refused in p.stdout, p)
+    unchanged(c, before)
+    open_up(c)
+    for mode, code in [(0o700, 1), (0o744, 1), (0o711, 1), (0o755, 0)]:
+        path.chmod(mode)
+        p = c.call(f'site_directory_check {shlex.quote(str(path))} alpha.test')
+        check(p.returncode == code and (refused in p.stdout) == (code == 1), oct(mode), p)
+        check(path.stat().st_mode & 0o777 == mode, 'never changes permissions')
+    path.chmod(0o700)
+    # Runs as root, or it cannot be told: not checked.
+    for text in ['', 'root\n', '0\n', 'no-such-user-here\n']:
+        user.write_text(text)
+        check(c.call(f'site_directory_check {shlex.quote(str(path))} alpha.test').returncode == 0, repr(text))
+    user.write_text('nobody\n')
+    c.tool('runuser', 'exit 1')
+    check(c.call(f'site_directory_readable {shlex.quote(str(path))}').returncode == 2, 'runuser itself does not work')
+    c.suite.out.chmod(0o700)
+
+
+NO_INDEX = '  ! 目录里没有 index.html，打开首页会显示 404。\n'
+OUTSIDE = '  ! 有链接指到了目录外，那些文件也会公开：\n'
+UNFINISHED = '  ! 文件太多，没有查完有没有链接指到目录外。\n'
+
+
+def directory_notes(c):
+    path = web(c)
+    notes = lambda: c.call(f'site_directory_notes {shlex.quote(str(path))}').stdout
+    check(notes() == '', notes())
+    (path / 'index.html').rename(path / 'page.html')
+    (path / 'inside').symlink_to(path / 'page.html')
+    (path / 'gone').symlink_to('/nowhere')
+    (path / '.git').mkdir()
+    (path / '.git/hidden').symlink_to('/etc')
+    check(notes() == NO_INDEX, 'links inside, broken ones and hidden ones are fine', notes())
+    (path / 'sub').mkdir()
+    (path / 'sub/secret').symlink_to('/etc/passwd')
+    (path / '.well-known').mkdir()
+    (path / '.well-known/other').symlink_to('/etc')
+    text = notes()
+    check(text.startswith(NO_INDEX + OUTSIDE) and f'  {path}/sub/secret → /etc/passwd\n' in text and '/.well-known/other → /etc\n' in text and text.count('→') == 2, text)
+    for i in range(5):
+        (path / f'x{i}').symlink_to('/etc')
+    check(notes().count('→') == 3, 'at most three', notes())
+    # They are part of what is confirmed, and do not stop it.
+    p = c.call('site_wizard static', f'alpha.test\n{path}\ny\n')
+    check(p.returncode == 0 and p.stdout.index('将要生效') < p.stdout.index(OUTSIDE) < p.stdout.index('确认添加？') < p.stdout.index('✓ 静态网站已添加'), p)
+    # A search that does not finish says so.
+    c.tool('timeout', 'case "$2" in find) printf "%s\\0" ' + shlex.quote(str(path / 'inside')) + '; exit 124;; esac; exec /usr/bin/timeout "$@"')
+    check(notes() == NO_INDEX + UNFINISHED, notes())
+
+
+# Where a redirect may go.
+BAD_START = '网址要以 http:// 或 https:// 开头，例如 https://new.example.com'
+BAD_CHARACTER = '网址里有不能用的字符：空格、引号、大括号、反斜杠。'
+
+
+def redirect_targets(c):
+    head = c.config.read_text()
+    before = exact(c)
+    inject = 'https://new.example.com\n}\nevil.test {\n    respond "x"'
+    for url, reason in [('new.example.com', BAD_START), ('ftp://new.example.com', BAD_START), ('https://', BAD_START), ('https://:443', BAD_START), ('', BAD_START), ('/path', BAD_START),
+                        *[('https://new.example.com/' + x + 'z', BAD_CHARACTER) for x in ['}', '{', '{env.HOME}', '"', '\\', '`', '\x01', *SPACES]], (inject, BAD_CHARACTER),
+                        *[(x, '不能跳转到自己。') for x in ['https://alpha.test', 'http://ALPHA.test/x', 'https://alpha.test.:8443', 'https://me@alpha.test/']]]:
+        p = c.cli('redirect', 'alpha.test', url)
+        check(p.returncode == 1 and p.stdout == '  ! ' + reason + '\n', repr(url), p)
+        unchanged(c, before, url)
+        if '\n' not in url:
+            p = c.call('site_wizard redirect', f'alpha.test\n{url}\n')
+            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '将要生效' not in p.stdout, repr(url), p)
+            unchanged(c, before, url)
+    p = c.call('site_wizard redirect', f'alpha.test\n{inject}\n')
+    check('evil' not in c.config.read_text(), p)
+    for url, target, written in [('https://new.example.com', 'https://new.example.com', 'https://new.example.com{uri}'), ('HTTPS://New.example.com/', 'https://New.example.com', 'https://New.example.com{uri}'),
+                                 ('http://new.example.com:81/a?b=c#d', 'http://new.example.com:81/a?b=c#d', 'http://new.example.com:81/a?b=c#d'), ('https://new.example.com//', 'https://new.example.com//', 'https://new.example.com//'),
+                                 ('https://new.example.com?q', 'https://new.example.com?q', 'https://new.example.com?q'), ('https://www.alpha.test', 'https://www.alpha.test', 'https://www.alpha.test{uri}')]:
+        c.config.write_text(head)
+        p = c.cli('redirect', 'alpha.test', url)
+        check(p.returncode == 0 and f'  ✓ 跳转已添加：https://alpha.test → {target}\n' in p.stdout, url, p)
+        check(c.config.read_text() == head + 'alpha.test {\n' + redirect(written) + '}\n' and not c.registry.read_text(), url, c.config.read_text())
+        adapts(c)
+
+
+# The command line.
+def site_commands(c):
+    one, two = web(c, 'one'), web(c, 'two')
+    head = c.config.read_text()
+    p = c.cli('static', 'alpha.test', one)
+    check(p.returncode == 0 and p.stdout.endswith('证书由 Caddy 自动申请；查看进度：ecaddy cert ls\n') and '撤销' not in p.stdout, p)
+    p = c.cli('redirect', 'beta.test', 'https://new.example.com')
+    check(p.returncode == 0, p)
+    text = c.config.read_text()
+    check(text == head + 'alpha.test {\n' + static(one) + '}\nbeta.test {\n' + redirect('https://new.example.com{uri}', 'beta.test') + '}\n', text)
+    before = exact(c)
+    for args, message in [(('static', 'alpha.test', one), '目录没有变化，无需修改。'), (('redirect', 'beta.test', 'https://new.example.com/'), '网址没有变化，无需修改。')]:
+        p = c.cli(*args)
+        check(p.returncode == 0 and p.stdout == '  ' + message + '\n', p)
+        unchanged(c, before, 'no write and no undo record')
+    for args, message in [(('static', 'beta.test', one), '  ! beta.test 已经是跳转。\n  要改的话，请在列表里选它。\n'), (('redirect', 'alpha.test', 'https://x.example.com'), '  ! alpha.test 已经是静态网站。\n  要改的话，请在列表里选它。\n'),
+                          (('add', 'alpha.test', '18080'), '  ! alpha.test 现在是静态网站，请先删除它再添加反代。\n'), (('add', 'beta.test', '18080'), '  ! beta.test 现在是跳转，请先删除它再添加反代。\n')]:
+        p = c.cli(*args)
+        check(p.returncode == 1 and p.stdout == message, args, p)
+        unchanged(c, before, args)
+    for args, message in [(('edit', 'alpha.test', '18080'), 'alpha.test 是静态网站，请用：ecaddy static alpha.test <目录>'), (('edit', 'beta.test', '18080'), 'beta.test 是跳转，请用：ecaddy redirect beta.test <网址>')]:
+        p = c.cli(*args)
+        check(p.returncode == 1 and message in p.stderr, args, p)
+        unchanged(c, before, args)
+    p = c.cli('auth', 'beta.test', '--user', 'me', stdin=PASSWORD + '\n')
+    check(p.returncode == 1 and '  ! 跳转不支持访问密码。\n' in p.stdout, p)
+    unchanged(c, before)
+    p = c.cli('static', 'alpha.test', two)
+    check(p.returncode == 0 and p.stdout == f'  配置检查通过，Caddy 可以读取这份配置。\n  ✓ 目录已更换：https://alpha.test → {two}\n', p)
+    p = c.cli('redirect', 'beta.test', 'https://other.example.com/x')
+    check(p.returncode == 0 and p.stdout.endswith('  ✓ 网址已更换：https://beta.test → https://other.example.com/x\n'), p)
+    check(c.config.read_text() == text.replace(str(one), str(two)).replace('https://new.example.com{uri}', 'https://other.example.com/x'), c.config.read_text())
+    # A name that is a proxy already.
+    c.registry.write_text(f'gamma.test -> {LOCAL}\n')
+    before = exact(c)
+    for args in [('static', 'gamma.test', one), ('redirect', 'gamma.test', 'https://x.example.com')]:
+        p = c.cli(*args)
+        check(p.returncode == 1 and p.stdout == '  ! gamma.test 已经是反向代理。要换成别的用途，请先删除反代。\n', p)
+        unchanged(c, before)
+    # A handwritten site stays.
+    c.config.write_text(c.config.read_text() + 'hand.test {\n    respond "mine"\n}\n')
+    before = exact(c)
+    p = c.cli('static', 'hand.test', one)
+    check(p.returncode == 1 and '已有 hand.test 的手写站点，脚本不会覆盖它' in p.stdout, p)
+    unchanged(c, before)
+    for args in [('static',), ('static', 'x.test'), ('redirect', 'x.test'), ('redirect', 'x.test', 'https://a.test', 'more')]:
+        p = c.cli(*args)
+        check(p.returncode == 2 and '需要两个参数：<你的域名> <' + ('目录' if args[0] == 'static' else '网址') + '>。' in p.stderr, p)
+    p = c.cli('static', 'x.test:80', one)
+    check('顺序是：ecaddy static <你的域名> <目录>' in p.stderr, p)
+    for command, first in [('static', '用法：ecaddy static <你的域名> <目录>\n打开这个目录里的文件。已经添加过就更换目录。\n点开头的文件（如 .git、.env）不会公开；不显示文件列表。\n例：ecaddy static www.example.com /var/www/site\n'),
+                           ('redirect', '用法：ecaddy redirect <你的域名> <网址>\n访问这个域名时跳到别的网址。已经添加过就更换网址。\n网址只写到域名时，会保留访问的路径；写了路径，就都跳到那个地址。\n例：ecaddy redirect old.example.com https://new.example.com\n')]:
+        check(c.cli(command, '-h').stdout == first, command)
+    check('\n静态网站和跳转：\n  static <' in c.cli('-h').stdout, 'general help')
+    check('你是不是想用：ecaddy redirect' in c.cli('redirct').stderr and '你是不是想用：ecaddy static' in c.cli('statc').stderr, 'suggestion')
+
+
+def site_takes_over_certificate(c):
+    """A certificate-only site is reused, with its renewal settings."""
+    path = web(c)
+    c.certificate('alpha.test')
+    check(c.cli('cert', 'add', 'alpha.test').returncode == 0, 'fixture')
+    policy = sections(c)
+    for args in [('static', 'alpha.test', path), ('redirect', 'alpha.test', 'https://new.example.com')]:
+        saved = c.config.read_bytes()
+        p = c.cli(*args)
+        text = c.config.read_text()
+        check(p.returncode == 0 and '添加后会直接沿用这张证书' in p.stdout and 'managed for certificate' not in text and sections(c) == policy, p, text)
+        check(text.index('certificate-policy-end') < text.index('easy-caddy-site-begin'), text)
+        adapts(c)
+        c.config.write_bytes(saved)
+
+
+def replace_keeps_everything(c):
+    """Changing the target swaps one section; password, certificate and handwritten lines keep their bytes."""
+    one, two = web(c, 'one'), web(c, 'two')
+    head = c.config.read_text()
+    extra = '    encode gzip   \n    header X-A "b c"\n\n    # mine\n    handle /api/* {\n        reverse_proxy 127.0.0.1:9\n    }\n'
+    for body in [policy_block() + auth_block() + '%s' + extra, extra + '%s' + policy_block()]:
+        for change in [lambda: None, lambda: fmt_only(c), lambda: crlf(c)]:
+            c.config.write_text(head + 'alpha.test {\n' + body % static(one) + '}\nafter.test {\n    respond "after"\n}\n')
+            change()
+            saved = c.config.read_bytes()
+            p = c.cli('static', 'alpha.test', two)
+            check(p.returncode == 0 and c.config.read_bytes() == saved.replace(str(one).encode(), str(two).encode()), p, c.config.read_text())
+            p = c.cli('undo', '-y')
+            check(p.returncode == 0 and f'把 alpha.test 的目录改为 {two}' in p.stdout and c.config.read_bytes() == saved, p)
+    p = c.cli('cert', 'renew', 'alpha.test', '--days', '20')
+    check(p.returncode == 0 and c.call(READ).stdout.startswith('static|'), p)
+
+
+def site_undo(c):
+    path = web(c)
+    c.registry.write_text(f'keep.test -> {LOCAL}\n')
+    head = exact(c, 'config', 'registry')
+
+    def undone(action):
+        p = c.cli('undo', '-y')
+        check(p.returncode == 0 and '✓ 已撤销：' + action + '\n' in p.stdout and '将撤销：' + action + '（0 分钟前）' in p.stdout, action, p)
+    for args, action in [(('static', 'alpha.test', path), '添加静态网站 alpha.test'), (('redirect', 'alpha.test', 'https://new.example.com'), '添加跳转 alpha.test')]:
+        check(c.cli(*args).returncode == 0, args)
+        undone(action)
+        check({k: v[3] for k, v in exact(c, 'config', 'registry').items() if '.backup' not in k} == {k: v[3] for k, v in head.items()} or c.config.read_bytes() == head['config/Caddyfile'][3], action)
+    check(c.cli('redirect', 'alpha.test', 'https://new.example.com').returncode == 0, 'add')
+    saved = c.config.read_bytes()
+    check(c.cli('redirect', 'alpha.test', 'https://new.example.com/x').returncode == 0, 'change')
+    undone('把 alpha.test 的跳转改为 https://new.example.com/x')
+    check(c.config.read_bytes() == saved, 'exactly')
+    check(c.cli('rm', 'alpha.test', '-y').returncode == 0, 'rm')
+    undone('删除 alpha.test')
+    check(c.config.read_bytes() == saved and c.registry.read_text() == f'keep.test -> {LOCAL}\n', 'exactly')
+
+
+def site_delete(c):
+    path = web(c)
+    c.certificate('alpha.test')
+    head = c.config.read_text()
+    c.registry.write_text(f'keep.test -> {LOCAL}\n')
+    check(c.cli('static', 'alpha.test', path).returncode == 0, 'add')
+    saved = c.config.read_bytes()
+    before = exact(c)
+    p = c.cli('rm', 'alpha.test', stdin='0\n')
+    check(p.returncode == 1 and f'将删除： https://alpha.test  →  {path}\n' in p.stdout and re.search('(?m)^    1  只删站点 +证书文件留着，但不再续签$', p.stdout) and '2  连证书一起删' in p.stdout and '反代' not in p.stdout, p)
+    unchanged(c, before)
+    p = c.cli('rm', 'alpha.test', stdin='1\n')
+    check(p.returncode == 0 and '  ✓ 站点删除成功：https://alpha.test\n' in p.stdout and c.config.read_text() == head and (c.root / 'storage/certificates/fixture/alpha.test').exists(), p)
+    # With renewal settings the certificate-only site stays.
+    c.config.write_bytes(saved)
+    check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'renew')
+    p = c.cli('rm', 'alpha.test', '-y')
+    check(p.returncode == 0 and '以后再添加站点会直接沿用' in p.stdout and c.call('certificate_placeholder_domains').stdout == 'alpha.test\n' and 'renewal_window_ratio' in sections(c), p)
+    check('easy-caddy-site' not in c.config.read_text(), c.config.read_text())
+    check(c.cli('static', 'alpha.test', path).returncode == 0, 'add again')
+    p = c.cli('rm', 'alpha.test', '--delete-cert', '-y')
+    check(p.returncode == 0 and c.config.read_text() == head and not (c.root / 'storage/certificates/fixture/alpha.test').exists() and not (c.state / 'automation/alpha.test').exists(), p)
+    check(c.registry.read_text() == f'keep.test -> {LOCAL}\n' and c.cli('undo', '-y').returncode == 1, 'the registry is not involved')
+
+
+# Every place that lists domains.
+def everywhere(c):
+    mixed(c)
+    text = c.config.read_text()
+    for name in ['proxy.test', 'static.test', 'old.test', 'only.test']:
+        c.certificate(name)
+    known = {'proxy.test': '反代', 'static.test': '静态网站', 'old.test': '跳转', 'only.test': '仅证书（未反代）'}
+    check(set(c.call('certificate_available_domains').stdout.split()) >= {'proxy.test', 'static.test', 'old.test'}, 'available')
+    p = c.call('certificate_known_domains')
+    check(dict(x.split('\t') for x in p.stdout.splitlines()) == known, p)
+    p = c.call('certificate_remove_menu', '0\n')
+    check(all(re.search(rf'(?m)^ +\d  {re.escape(k)} +{re.escape(v)}$', p.stdout) for k, v in known.items()), p.stdout)
+    p = c.cli('ls')
+    check(p.returncode == 0 and '脚本添加的反向代理（1 个）' in p.stdout, p)
+    check('\n\n  静态网站和跳转（2 个）\n   2  https://static.test\n       静态网站  ' + str(c.root / 'srv/site') + '\n   3  https://old.test\n       跳转  https://new.example.com\n\n  只申请了证书' in p.stdout, p.stdout)
+    check(p.stdout.split('手写的反代')[1].count(' - ') == 1 and '- hand.test' in p.stdout, p.stdout)
+    for name, word in [('static.test', '静态网站'), ('old.test', '跳转')]:
+        before = exact(c)
+        p = c.cli('cert', 'rm', name, '-y')
+        check(p.returncode == 1 and f'  ! {name} 还有{word}在使用这张证书。\n  只删证书的话，Caddy 会立刻为它重新申请。要不再使用这个域名，请把站点一起删除。\n' in p.stdout, p)
+        p = c.cli('cert', 'rm', name, stdin='n\n')
+        check(p.returncode == 1 and '连同站点一起删除？[y/N]：' in p.stdout, p)
+        unchanged(c, before)
+        for command in ['info', 'cert log', 'cert renew', 'cert copy']:
+            p = c.cli(*command.split(), name, *(['--days', '30'] if 'renew' in command else []))
+            check('没有找到' not in p.stdout + p.stderr, command, p)
+            if command == 'cert renew':
+                check(p.returncode == 0 and 'renewal_window_ratio' in sections(c, name) and c.call(READ.replace('alpha.test', name)).stdout.startswith(word == '跳转' and 'redirect|' or 'static|'), p)
+    c.config.write_text(text)
+    p = c.cli('cert', 'rm', 'old.test', stdin='y\n')
+    check(p.returncode == 0 and 'old.test' not in c.config.read_text() and not (c.root / 'storage/certificates/fixture/old.test').exists(), p)
+
+
+def site_info(c):
+    mixed(c)
+    path = c.root / 'srv/site'
+    c.certificate('static.test')
+    p = c.cli('info', 'static.test')
+    check(p.returncode == 0 and re.sub(r'\d+ 天', 'N 天', p.stdout) == f'  类型  静态网站\n  目录  {path}\n  证书  有效，还剩 N 天\n  复制  未开启\n  密码  未设置\n', p)
+    p = c.cli('info', 'old.test')
+    check(p.returncode == 0 and p.stdout.startswith('  类型  跳转\n  网址  https://new.example.com\n  证书  正在等待签发\n') and '密码' not in p.stdout, p)
+    path.rename(c.root / 'srv/moved')
+    p = c.cli('info', 'static.test')
+    check(p.returncode == 0 and f'  目录  {path}\n  ! 没有这个目录：{path}\n  证书' in p.stdout, p)
+    check(c.cli('info', 'hand.test').returncode == 1 and c.cli('info', 'nobody.test').returncode == 1, 'unknown')
+
+
+# The menus.
+MENU = '输入编号管理，或选 a / b：'
+
+
+def site_menus(c):
+    path, other = web(c), web(c, 'other')
+    c.certificate('alpha.test')
+    page, back = '请选择：', '按回车返回'
+    steps = [('请输入选项: ', '19\n'), (MENU, 'a\n'), ('你的域名：', 'alpha.test\n'), ('目录：', f'{path}\n'), ('回车=添加]：', '\n'), (back, '\n'),
+             (MENU, 'b\n'), ('你的域名：', 'old.test\n'), ('网址：', 'https://new.example.com\n'), ('回车=添加]：', '\n'), ('请选择 > ', 'r\n'), (back, '\n'), (MENU, '9\n'), (back, '\n'),
+             (MENU, '1\n'), (page, '1\n'), ('目录：', f'{other}\n'), ('回车=修改]：', '\n'), (back, '\n'), (page, '2\n'), ('用户名：', 'me\n'), ('不显示）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n'), (back, '\n'), (page, '0\n'),
+             (MENU, '2\n'), (page, '1\n'), ('网址：', 'https://b.example.com/x\n'), ('回车=修改]：', '\n'), (back, '\n'), (page, '2\n'), ('续签 / 复制', ''), (page, '0\n')]
+    # On a redirect's page there is no password entry, so 2 is the certificate page and 4 deletes.
+    steps = [x for x in steps if x != ('续签 / 复制', '')] + [(page, '4\n'), (page, '1\n'), (back, '\n'), (MENU, '0\n'), ('请输入选项: ', '0\n')]
+    code, text = c.terminal(['/bin/bash', c.suite.script], steps, size=(60, 100), timeout=90)
+    check(code == 0, text[-3000:])
+    check('  静态网站和跳转\n' in text and '\n  还没有。\n\n    a  添加静态网站\n    b  添加跳转\n    0  返回\n  › ' + MENU in text, text[:3000])
+    check(f'✓ 静态网站已添加：https://alpha.test → {path}\n  改错了可以撤销：ecaddy undo\n' in text and '✓ 跳转已添加：https://old.test → https://new.example.com\n  改错了可以撤销：ecaddy undo\n' in text, text)
+    check(f'\n   1  https://alpha.test\n       静态网站  {path}\n   2  https://old.test\n       跳转  https://new.example.com\n\n    a  添加静态网站' in text, text)
+    check('没有选项 9，请输入菜单里的编号。' in text, text)
+    check(re.search(r'\n\n    1  更换目录\n    2  访问密码 +未设置\n    3  证书设置 +续签 / 复制\n    4  查看日志\n    5  删除站点\n    0  返回\n', text), text)
+    check(re.search(r'\n\n    1  更换网址\n    2  证书设置 +续签 / 复制\n    3  查看日志\n    4  删除站点\n    0  返回\n', text), text)
+    check(f'静态网站  {other}  需要密码\n' in text and '✓ 站点删除成功：https://old.test' in text and '    1  自动续签\n' in text, text)
+    check(c.config.read_text().count('easy-caddy-site-begin') == 1 and 'basic_auth' in c.config.read_text(), c.config.read_text())
+
+
+def browse_numbers(c):
+    mixed(c)
+    ask, page = '输入编号管理，回车返回：', '请选择：'
+    code, text = c.terminal_call('proxy_browse_menu', [(ask, '4\n'), (ask, '1\n'), (page, '0\n'), (ask, '2\n'), (page, '0\n'), (ask, '3\n'), (page, '5\n'), ('按回车返回', '\n'), (page, '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
+    check(code == 0 and '请输入 1-3 之间的编号。' in text, text)
+    order = [text.index(x) for x in ['1  更换后端', '1  更换目录', '1  更换网址']]
+    check(order == sorted(order) and '没有选项 5，请输入菜单里的编号。' in text, text)
+    # Without any proxy the numbers start at 1.
+    c.registry.write_text('')
+    c.config.write_text(re.sub(r'(?s)proxy\.test \{.*?\n\}\n', '', c.config.read_text()))
+    code, text = c.terminal_call('proxy_browse_menu', [(ask, '1\n'), (page, '0\n'), (ask, '\n')], size=(60, 100))
+    check(code == 0 and '1  更换目录' in text, text)
+
+
+def narrow_sites(c):
+    mixed(c)
+    c.config.write_text(re.sub(r'(?s)hand\.test \{.*?\n\}\n', '', c.config.read_text()))
+    for command, answer in [('site_menu', [(MENU, '0\n')]), ('show_reverse_proxies', []), ('proxy_site_menu static.test', [('请选择：', '0\n')])]:
+        code, text = c.terminal_call('ui_measure; ' + command, answer, size=(50, 44))
+        # Only the fixture's own long paths may be cut, never shortened.
+        check(all(columns(x) <= 44 or str(c.root) in x for x in text.split('\n')), command, text)
+    check('反代 1 个   网站 2 个\n' in main_menu(c, 44), 'status line')
+    text = main_menu(c, 80)
+    check('反代 1 个   网站 2 个   脚本版本：' in text and '19  静态网站和跳转      打开目录里的文件 / 跳到别的网址\n' in text, text)
+
+
+# Password, health check, backup.
+def static_password(c):
+    path = web(c)
+    check(c.cli('static', 'alpha.test', path).returncode == 0, 'add')
+    p = auth(c, '--user', 'me')
+    check(p.returncode == 0 and '密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout and '静态网站  ' + str(path) + '  需要密码\n' in c.cli('ls').stdout, p)
+    secret = re.search(r'(?s)    # easy-caddy-auth-begin.*?auth-end alpha.test\n', c.config.read_text())[0]
+    check(c.cli('static', 'alpha.test', web(c, 'two')).returncode == 0 and secret in c.config.read_text(), 'kept')
+    p = auth(c, '--off', stdin='')
+    check(p.returncode == 0 and 'basic_auth' not in c.config.read_text(), p)
+
+
+def site_doctor(c):
+    keep = healthy(c)
+    path = web(c)
+    good = c.config.read_text()
+    doctor(c, 0, '✓ 反代登记和配置一致（1 个）', absent=['网站目录'])
+    c.config.write_text(good + 'static.test {\n' + static(path, 'static.test') + '}\nold.test {\n' + redirect('https://new.example.com{uri}', 'old.test') + '}\n')
+    for name in ['static.test', 'old.test']:
+        c.certificate(name)
+    c.tool('curl', 'echo probed >> "$UX_ROOT/probe.trace"; exit 1')
+    doctor(c, 0, '✓ 反代登记和配置一致（1 个）', '✓ 网站目录都正常', '✓ 域名都有解析记录', '✓ 后端都有响应', '✓ 证书都正常')
+    check(not (c.root / 'probe.trace').exists(), 'a directory or an address is not a backend')
+    # Without any proxy nothing is said about backends.
+    registry, config = c.registry.read_text(), c.config.read_text()
+    c.registry.write_text('')
+    c.config.write_text(re.sub(r'(?s)alpha\.test \{.*?\n\}\n', '', config))
+    doctor(c, 0, '✓ 网站目录都正常', '✓ 域名都有解析记录', '✓ 证书都正常', absent=['后端'])
+    c.registry.write_text(registry)
+    c.config.write_text(config)
+    (c.root / 'dns-old.test').write_text('2')
+    doctor(c, 1, '! old.test 没有解析记录')
+    (c.root / 'dns-old.test').unlink()
+    path.rename(c.root / 'srv/moved')
+    doctor(c, 1, f'! static.test 的目录不见了：{path}', '处理：ecaddy info static.test', absent=['网站目录都正常'])
+    (c.root / 'srv/moved').rename(path)
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/order.trace"\ncase "$1" in show) case "$*" in *User*) cat "$UX_ROOT/user" || exit 1;; esac;; is-active) echo active;; esac')
+    (c.root / 'user').write_text('nobody\n')
+    doctor(c, 1, f'! static.test 的目录 Caddy 读不了：{path}', '处理：ecaddy info static.test', absent=['网站目录都正常'])
+    (c.root / 'user').unlink()
+    doctor(c, 0, '— 没有检查：static.test 的目录 Caddy 能不能读（查不到它用哪个用户运行）', absent=['网站目录都正常'])
+    (c.root / 'user').write_text('root\n')
+    c.config.write_text(config.replace('    file_server\n', '    file_server browse\n'))
+    doctor(c, 0, '— 没有检查：static.test 的目录（设置被手动改过）')
+    keep.close()
+
+
+def site_restore(c):
+    mixed(c)
+    (c.state / 'export-domains').write_text('')
+    output = c.root / 'home/saved.tar.gz'
+    p = c.cli('backup', output)
+    check(p.returncode == 0 and '  不含网站文件，请自己备份目录。\n' in p.stdout, p)
+    saved = c.config.read_bytes()
+    c.config.write_text('x.test {\n    respond "x"\n}\n')
+    p = restore(c, output)
+    check(p.returncode == 0 and '  反代：1 个\n  静态网站和跳转：2 个\n  不含网站文件，请自己备份目录。\n' in p.stdout and '  ✓ 已恢复 1 个反代。\n  静态网站和跳转：2 个\n' in p.stdout and c.config.read_bytes() == saved, p)
+    # Only a missing certificate of a static site is left to report.
+    for name in ['proxy.test', 'old.test']:
+        c.certificate(name)
+    check('没有证书的域名会自动重新申请' in restore(c, output).stdout, 'missing certificate')
+    c.certificate('static.test')
+    check('没有证书的域名会自动重新申请' not in restore(c, output).stdout, 'all there')
+    # Without these sites the text is as before.
+    c.config.write_text('x.test {\n    respond "x"\n}\n')
+    p = c.cli('backup', c.root / 'home/plain.tar.gz')
+    check(p.returncode == 0 and '网站' not in p.stdout, p)
+    p = restore(c, c.root / 'home/plain.tar.gz')
+    check(p.returncode == 0 and '网站' not in p.stdout, p)
+
+
+RELEASE_110 = 'ab7864c204cc9b453c97a35805ee2bdec70756fb'
+
+
+def old_version(c):
+    """Version 1.1.0 must not touch the new sites: it takes them for handwritten ones."""
+    old = c.root / 'old.sh'
+    if c.suite.old_script:
+        old.write_bytes(Path(c.suite.old_script).read_bytes())
+    else:
+        old.write_bytes(subprocess.run(['git', '-C', str(Path(__file__).resolve().parent), 'show', RELEASE_110 + ':easyCaddy.sh'], check=True, capture_output=True).stdout)
+    check("SCRIPT_VERSION='1.1.0'" in old.read_text(), 'not the old version')
+    mixed(c)
+    before = (c.config.read_bytes(), c.registry.read_bytes())
+    p = c.execute(['/bin/bash', old, 'ls'])
+    check(p.returncode == 0 and '（1 个）' in p.stdout, p)
+    for name in ['static.test', 'old.test']:
+        for args in [('add', name, '18080'), ('edit', name, '18080'), ('rm', name, '-y'), ('info', name)]:
+            p = c.execute(['/bin/bash', old, *args])
+            check(p.returncode != 0 and (c.config.read_bytes(), c.registry.read_bytes()) == before, args, p)
+
+
+# Real Caddy.
+def fetch(https, path, domain='alpha.test', user=''):
+    """One request with the path exactly as given."""
+    context = ssl._create_unverified_context()
+    with socket.create_connection(('127.0.0.1', https), timeout=5) as tcp, context.wrap_socket(tcp, server_hostname=domain) as tls:
+        extra = 'Authorization: Basic ' + base64.b64encode(user.encode()).decode() + '\r\n' if user else ''
+        tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {domain}\r\n{extra}Connection: close\r\n\r\n'.encode())
+        data = b''
+        while part := tls.recv(65536):
+            data += part
+    head, _, body = data.partition(b'\r\n\r\n')
+    lines = head.decode().split('\r\n')
+    return int(lines[0].split()[1]), {k.lower(): v for k, v in (x.split(': ', 1) for x in lines[1:])}, body
+
+
+SHOWN = {'/': b'start', '/a.b.txt': b'open', '/x..y': b'open', '/%E4%B8%AD%E6%96%87.txt': b'open', '/.well-known/x': b'open', '/sub/page.html': b'open'}
+HIDDEN = ['/.git/config', '/.git', '/.git/', '/.env', '/.env/', '//.env', '/sub/.env', '/sub/.svn/x', '/sub%2f.env', '/sub/%2eenv', '/sub\\.env', '/.well-known/../.env', '/.well-known/%2e%2e/.env',
+          '/.well-known/..%2f.env', '/.WELL-KNOWN/../.env', '/./.env', '/sub/..//.env', '/.well-known%2f..%2f.env', '/%2eenv', '/%2Egit/config', '/.env?x=/.well-known/']
+
+
+def real_static(c):
+    with running_caddy(c) as https:
+        path, second = web(c, '中文 with space'), web(c, 'second')
+        for name in ['a.b.txt', 'x..y', '中文.txt', '.well-known/x', 'sub/page.html', '.git/config', '.env', 'sub/.env', 'sub/.svn/x']:
+            (path / name).parent.mkdir(exist_ok=True)
+            (path / name).write_text('secret' if name != '.well-known/x' and '/.' in '/' + name else 'open')
+        check(c.cli('static', 'alpha.test', path).returncode == 0, 'add')
+        wait(lambda: isinstance(served(https), bytes), 'no certificate')
+
+        def visit(user=''):
+            for url, text in SHOWN.items():
+                status, _, body = fetch(https, url, user=user)
+                check(status == 200 and body.startswith(text), url, status, body)
+            for url in HIDDEN:
+                status, _, body = fetch(https, url, user=user)
+                check(status == 404 and b'secret' not in body, url, status, body)
+            status, _, body = fetch(https, '/sub/', user=user)
+            check(status == 404 and b'page.html' not in body, 'no listing', status, body)
+        visit()
+        fmt_only(c)
+        check(c.cli('reload').returncode == 0, 'reload')
+        visit()
+        check(auth(c, '--user', 'me').returncode == 0, 'password')
+        for url in [*SHOWN, *HIDDEN]:
+            status, _, body = fetch(https, url)
+            check(status == 401 and b'secret' not in body and b'open' not in body, url, status, body)
+        check(fetch(https, '/', user='me:wrong pass')[0] == 401, 'wrong password')
+        visit('me:' + PASSWORD)
+        # Another directory: still closed, and it is the new one.
+        check(c.cli('static', 'alpha.test', second).returncode == 0, 'change')
+        check(fetch(https, '/')[0] == 401 and fetch(https, '/', user='me:' + PASSWORD)[2] == b'start second', 'after the change')
+        # Going back must not open it either.
+        check(c.cli('undo', '-y').returncode == 0 and fetch(https, '/')[0] == 401 and fetch(https, '/', user='me:' + PASSWORD)[2].startswith(b'start'), 'after undo')
+        # Switching a release through a link needs no change in the script.
+        check(auth(c, '--off', stdin='').returncode == 0, 'off')
+        link = c.root / 'srv/current'
+        link.symlink_to(path)
+        check(c.cli('static', 'alpha.test', link).returncode == 0 and fetch(https, '/')[2].startswith('start 中文'.encode()), 'link')
+        link.unlink()
+        link.symlink_to(second)
+        check(fetch(https, '/')[2] == b'start second', 'link moved')
+
+
+def real_redirect(c):
+    with running_caddy(c) as https:
+        check(c.cli('redirect', 'alpha.test', 'https://new.example.com').returncode == 0, 'add')
+        wait(lambda: isinstance(served(https), bytes), 'no certificate')
+        for url in ['/', '/a/b?c=d&e', '/%E4%B8%AD?x=%2F']:
+            status, headers, _ = fetch(https, url)
+            check(status == 302 and headers['location'] == 'https://new.example.com' + url, url, status, headers)
+        for target in ['https://new.example.com/fixed', 'https://new.example.com/?from=old', 'https://new.example.com/#part']:
+            check(c.cli('redirect', 'alpha.test', target).returncode == 0, target)
+            for url in ['/', '/a/b?c=d']:
+                status, headers, _ = fetch(https, url)
+                check(status == 302 and headers['location'] == target, url, status, headers)
+
+
 CASES = [('m-narrow-layout', narrow_home),
          ('m-widths', home_widths),
          ('m-not-a-terminal', home_piped),
@@ -282,7 +978,33 @@ CASES = [('m-narrow-layout', narrow_home),
          ('n-renewal-after-reformatting', reformatted(reformatted_renewal)),
          ('n-delete-after-reformatting', reformatted(reformatted_delete)),
          ('n-placeholder-after-reformatting', reformatted(reformatted_placeholder)),
-         ('n-incomplete-sections-refused', incomplete_sections)]
+         ('n-incomplete-sections-refused', incomplete_sections),
+         ('k-section-text', section_text),
+         ('k-section-refuses-injection', section_refuses),
+         ('k-changed-by-hand', section_changed),
+         ('k-directory-table', directory_table),
+         ('k-directory-refused', directory_refused),
+         ('k-directory-accepted', directory_accepted),
+         ('k-directory-dots', directory_dots),
+         ('k-directory-permission', directory_permission),
+         ('k-directory-notes', directory_notes),
+         ('k-redirect-targets', redirect_targets),
+         ('k-commands', site_commands),
+         ('k-takes-over-certificate', site_takes_over_certificate),
+         ('k-replace-keeps-everything', replace_keeps_everything),
+         ('k-undo', site_undo),
+         ('k-delete', site_delete),
+         ('k-every-list', everywhere),
+         ('k-info', site_info),
+         ('k-menus', site_menus),
+         ('k-browse-numbers', browse_numbers),
+         ('k-narrow', narrow_sites),
+         ('k-password', static_password),
+         ('k-doctor', site_doctor),
+         ('k-backup-and-restore', site_restore),
+         ('k-version-110-leaves-them-alone', old_version),
+         ('k-real-static-site', real_static),
+         ('k-real-redirect', real_redirect)]
 
 
 def main():
@@ -291,7 +1013,10 @@ def main():
     parser.add_argument('--caddy-bin', required=True)
     parser.add_argument('--evidence-dir', required=True)
     parser.add_argument('--only', default='')
-    suite = Suite(parser.parse_args())
+    parser.add_argument('--old-script', default='', help='easyCaddy.sh of version 1.1.0; read from git when missing')
+    args = parser.parse_args()
+    suite = Suite(args)
+    suite.old_script = args.old_script
     for name, callback in CASES:
         suite.case(name, callback)
     return suite.finish()
