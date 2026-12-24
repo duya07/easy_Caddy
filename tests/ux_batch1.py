@@ -729,6 +729,7 @@ HELP = {'status': '用法：ecaddy status\n查看 Caddy 是否在运行，以及
         'install': '用法：ecaddy install\n从 Caddy 官方软件源安装 Caddy。已经安装时只显示版本。\n',
         'update': '用法：ecaddy update [--check]\n更新这个脚本，不影响反代、证书和 Caddy 本身。更新前会备份旧脚本。\n'
                   '  --check   只检查有没有新版本\n',
+        'info': '用法：ecaddy info <你的域名>\n查看一个反代的后端、证书和复制状态。\n',
         'version': '用法：ecaddy version\n显示脚本版本。\n'}
 
 
@@ -898,6 +899,109 @@ def failure_watch(c):
     check('证书没有签发' not in text and hint in text, text)
 
 
+# B4
+def rule(c, text, domain='alpha.test'):
+    (c.state / 'automation').mkdir(mode=0o700, exist_ok=True)
+    (c.state / 'automation' / domain).write_text(text + '\n')
+
+
+def add_site(c, domain='alpha.test', port=18080):
+    p = c.call(f'apply_reverse_proxy {domain} http://127.0.0.1:{port}')
+    check(p.returncode == 0, p)
+
+
+def delete_choices(c):
+    for state, note in [(None, '证书文件留着，但不再续签'), ('on', '证书继续自动续签'), ('off', '证书保留，自动续签仍是关闭的')]:
+        for answer in ['1', ' 1 ', '2']:
+            cert = c.certificate('alpha.test')
+            add_site(c)
+            if state:
+                p = c.call('certificate_automation_set alpha.test ' + ('on 30' if state == 'on' else 'off 0'))
+                check(p.returncode == 0, p)
+            before = (c.config.read_bytes(), c.registry.read_bytes())
+            for cancel in ['0\n', '\n', 'y\n', '3\n', '']:
+                p = c.cli('rm', 'alpha.test', stdin=cancel)
+                check(p.returncode == 1 and (c.config.read_bytes(), c.registry.read_bytes()) == before, cancel, p)
+            p = c.cli('rm', 'alpha.test', stdin=answer + '\n')
+            check(p.returncode == 0 and c.registry.read_text() == '', state, answer, p)
+            check(re.search('^    1  只删反代 +' + note + '$', p.stdout, re.M) and
+                  re.search('^    2  连证书一起删 +同时清理 Caddy 里的证书文件$', p.stdout, re.M) and '  › 请选择：' in p.stdout, p.stdout)
+            check('确定删除' not in p.stdout, 'asked twice')
+            config = c.config.read_text()
+            if answer == '2':
+                check('alpha.test {' not in config and not cert.exists() and not (c.state / 'automation/alpha.test').exists(), config)
+            else:
+                check(cert.exists() and ('alpha.test {' in config) == bool(state) and 'reverse_proxy' not in config, state, config)
+                check(c.cli('cert', 'rm', 'alpha.test', '-y').returncode == 0, 'cleanup')
+
+
+def delete_options(c):
+    for options, stdin, code in [(['-y'], '', 0), (['--keep-cert'], 'y\n', 0), (['--keep-cert'], '1\n', 1), (['--delete-cert'], 'n\n', 1), (['--delete-cert', '-y'], '', 0)]:
+        c.registry.write_text('')
+        c.config.write_text(c.config.read_text().split('alpha.test {')[0])
+        cert = c.certificate('alpha.test')
+        add_site(c)
+        p = c.cli('rm', 'alpha.test', *options, stdin=stdin)
+        check(p.returncode == code and '只删反代' not in p.stdout and ('确定删除？[y/N]：' in p.stdout) == ('-y' not in options), options, p)
+        check(cert.exists() == ('--delete-cert' not in options or code == 1), options)
+
+
+# B2
+def site_info(c):
+    add_site(c, port=1)
+    p = c.cli('info', 'alpha.test')
+    check(p.returncode == 0 and p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  正在等待签发\n  复制  未开启\n', p)
+    journal(c, challenge('dns', 'NXDOMAIN'))
+    check('  ! 证书没有签发：域名还没有解析（3 分钟前）\n' in c.cli('info', 'ALPHA.test').stdout, 'reason')
+    c.certificate('alpha.test', 54)
+    copying(c, 'alpha.test')
+    p = c.cli('info', 'alpha.test')
+    # A certificate issued this very second still has all 54 days.
+    p.stdout = p.stdout.replace('还剩 54 天', '还剩 53 天')
+    check(p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  复制  ' + str(c.root / 'export/alpha.test') + '\n', p)
+    c.config.write_text(c.config.read_text() + 'hand.test {\n    reverse_proxy 127.0.0.1:1\n}\n')
+    for domain in ['missing.test', 'hand.test']:
+        p = c.cli('info', domain)
+        check(p.returncode == 1 and p.stdout == '' and '没有找到这个反代：' + domain in p.stderr, p)
+    check(c.cli('info').returncode == 2 and c.cli('info', 'a.test', 'b.test').returncode == 2, 'usage')
+    check('  info <你的域名>                查看一个反代的后端、证书和复制状态\n' in c.cli('-h').stdout, 'help')
+
+
+def site_page(c):
+    for index, domain in enumerate(['alpha.test', 'beta.test']):
+        add_site(c, domain, index + 1)
+    c.certificate('alpha.test', 54)
+    (c.root / 'journal').write_text('alpha.test log line\n')
+    top, listing, page, back = '请输入选项: ', '输入编号管理，回车返回：', '请选择：', '按回车返回'
+    code, text = c.terminal(['/bin/bash', c.suite.script], [
+        (top, '2\n'), (listing, '9\n'), ('请输入 1-2 之间的编号', ''), (listing, '1\n'),
+        (page, '1\n'), ('后端地址：', '3\n'), (CONFIRM_EDIT, '\n'), (back, '\n'),
+        (page, '2\n'), ('alpha.test log line', ''), (back, '\n'),
+        (page, '3\n'), ('开启复制', ''), (page, '2\n'), ('请输入证书父目录', str(c.root / 'export') + '\n'), (back, '\n'),
+        (page, '3\n'), ('取消复制', ''), (page, '0\n'),
+        (page, '3\n'), (page, '1\n'), ('自动续签吗', '\n'), ('提前多少天', '20\n'), (back, '\n'),
+        (page, '4\n'), (page, '0\n'), (back, '\n'),
+        (page, '4\n'), (page, '2\n'), (back, '\n'), (listing, '\n'), (top, '0\n')], size=(60, 100), timeout=60)
+    check(code == 0, text)
+    pages = [x for x in text.split('  1  更换后端')[:-1]]
+    first = '\n'.join(pages[0].rstrip().split('\n')[-3:]).replace('还剩 54 天', '还剩 53 天')
+    check(first == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  复制  未开启', first)
+    check('  后端  http://127.0.0.1:3  ' in pages[1] and '  复制  ' + str(c.root / 'export/alpha.test') in pages[3], 'refreshed after each action')
+    menu_text = text.split('  1  更换后端')[1].split('请选择')[0]
+    check(re.match(r'\n    2  查看日志\n    3  证书设置 +续签 / 复制\n    4  删除站点\n    0  返回\n', menu_text), menu_text)
+    after = text.split('反向代理删除成功')[1].split(listing)[0].split('查看反向代理')
+    check(len(after) == 2 and 'https://beta.test' in after[1] and 'https://alpha.test' not in after[1], 'back to the list after deleting', after)
+    check(c.registry.read_text() == 'beta.test -> http://127.0.0.1:2\n' and domains(c) == [], 'state')
+
+
+def listing_without_terminal(c):
+    add_site(c)
+    for p in [c.cli('ls'), menu(c, '2\n0\n')]:
+        check(p.returncode == 0 and 'https://alpha.test' in p.stdout and '输入编号管理' not in p.stdout, p)
+    code, text = c.terminal(['/bin/bash', c.suite.script, 'ls'])
+    check(code == 0 and '输入编号管理' not in text, text)
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -932,7 +1036,12 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('b1-failure-classification', failure_classes),
          ('b1-latest-round-only', failure_rounds),
          ('b1-reason-shown-in-lists-and-details', failure_display),
-         ('b1-waiting-page-shows-changes-only', failure_watch)]
+         ('b1-waiting-page-shows-changes-only', failure_watch),
+         ('b4-delete-offers-two-choices', delete_choices),
+         ('b4-delete-options-unchanged', delete_options),
+         ('b2-info-command', site_info),
+         ('b2-site-page-actions', site_page),
+         ('b2-listing-unchanged-outside-terminal-menu', listing_without_terminal)]
 
 
 def main():

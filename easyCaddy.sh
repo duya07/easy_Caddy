@@ -944,9 +944,13 @@ function proxy_pick_domain() {
 
 # proxy_edit_wizard：只换后端
 function proxy_edit_wizard() {
-    local domain current
     proxy_pick_domain '要修改哪一个' || return 1
-    domain=$PROXY_PICKED
+    proxy_edit_domain "$PROXY_PICKED"
+}
+
+# proxy_edit_domain <已登记的域名>
+function proxy_edit_domain() {
+    local domain=$1 current
     current=$(proxy_registry_upstream "$domain") || return 1
     printf '\n'
     ui_field '当前：' "https://$domain  →  $current"
@@ -1098,6 +1102,118 @@ show_reverse_proxies() (
 )
 
 #--------------------------------------------
+# 单个站点：摘要（ecaddy info 与站点页共用）和管理页，只用于脚本登记的反代
+#--------------------------------------------
+# proxy_site_summary <域名>：后端、证书、复制各一行；证书没下来时附上原因
+proxy_site_summary() {
+    local domain=$1 name=${1,,} upstream root cert rc times expires starts copy
+    name=${name%.}
+    upstream=$(proxy_registry_upstream "$domain") || return 1
+    printf '  '; ui_paint 90 '后端'; printf '  %s  ' "$upstream"
+    ui_status_paint "$(proxy_backend_status "$upstream")"; printf '\n'
+
+    printf '  '; ui_paint 90 '证书'; printf '  '
+    rc=1
+    if root=$(certificate_storage_root 2>/dev/null); then
+        cert=$(certificate_select_pair "$root" "$name" 2>/dev/null); rc=$?
+    fi
+    if [ "$rc" = 0 ] && times=$(certificate_pair_valid "$cert" "${cert%.crt}.key" "$name" 2>/dev/null); then
+        read -r expires starts <<< "$times"
+        ui_say 32 "有效，还剩 $(((expires - $(date +%s)) / 86400)) 天"
+    elif [ "$rc" != 2 ]; then ui_say 33 '暂时读不到证书状态'
+    elif [ -n "$(certificate_candidates "$root" "$name" 2>/dev/null | tr '\0' '\n')" ]; then
+        ui_say 33 '已有证书不能使用（过期、尚未生效或配对异常）'
+    else
+        ui_say 33 '正在等待签发'
+        CERT_FAILURE_STATE=''
+        if [ -t 1 ]; then certificate_failure_show "$name"; else certificate_failure_show "$name" title; fi
+    fi
+
+    certificate_copy_registered "$name" 2>/dev/null; rc=$?
+    case "$rc" in
+        0) if copy=$(certificate_read_directory 2>/dev/null); then copy=$copy/$name; else copy='已开启，但还没有设置复制目录'; fi ;;
+        1) copy='未开启' ;;
+        *) copy='暂时读不到复制设置' ;;
+    esac
+    printf '  '; ui_paint 90 '复制'; printf '  %s\n' "$copy"
+}
+
+# proxy_site_menu <域名>：站点管理页；删除成功或返回时结束
+proxy_site_menu() {
+    local domain=$1 option
+    while proxy_registry_upstream "$domain" >/dev/null; do
+        ui_page "$domain"
+        proxy_site_summary "$domain"
+        printf '\n'
+        ui_item 1 '更换后端'
+        ui_item 2 '查看日志'
+        ui_item 3 '证书设置' '续签 / 复制'
+        ui_item 4 '删除站点'
+        ui_item 0 '返回'
+        printf '\n'
+        ui_read option '请选择：' || return 0
+        case "$(proxy_trim "$option")" in
+            1) ui_page '更换后端'; proxy_edit_domain "$domain" ;;
+            2) ui_page '查看日志'; certificate_show_logs "$domain" ;;
+            3) proxy_site_certificate_menu "$domain" || continue ;;
+            4) ui_page '删除站点'; delete_reverse_proxy "$domain" ;;
+            0|q|Q) return 0 ;;
+            '') continue ;;
+            *) ui_warn "没有选项 $option，请输入菜单里的编号。" ;;
+        esac
+        ui_pause || return 0
+    done
+}
+
+# 站点页的“证书设置”；没有执行操作时返回 1
+proxy_site_certificate_menu() {
+    local name=${1,,} option registered label='开启复制'
+    name=${name%.}
+    certificate_copy_registered "$name"; registered=$?
+    [ "$registered" != 0 ] || label='取消复制'
+    ui_page '证书设置'
+    ui_sub "$name"
+    printf '\n'
+    ui_item 1 '自动续签'
+    ui_item 2 "$label"
+    ui_item 0 '返回'
+    printf '\n'
+    ui_read option '请选择：' || return 1
+    case "$(proxy_trim "$option")" in
+        1) certificate_renewal_domain "$name" ;;
+        2) if [ "$registered" = 0 ]; then certificate_copy_cancel "$name"
+           else certificate_copy_enable "$name" yes; fi ;;
+        0|q|Q|'') return 1 ;;
+        *) ui_warn "没有选项 $option，请输入菜单里的编号。" ;;
+    esac
+    return 0
+}
+
+# 菜单 2：交互终端里可以输入编号进入站点页；其它情况只显示列表
+proxy_browse_menu() {
+    local input index
+    local -a domains
+    while true; do
+        ui_page '查看反向代理'
+        show_reverse_proxies
+        mapfile -t domains < <(proxy_registry_domains)
+        if ! ui_interactive || [ "${#domains[@]}" -eq 0 ]; then ui_pause; return $?; fi
+        printf '\n'
+        while true; do
+            ui_read input '输入编号管理，回车返回：' || return 0
+            input=$(proxy_trim "$input")
+            if [ -z "$input" ] || [ "$input" = 0 ]; then return 0; fi
+            if [[ "$input" =~ ^[0-9]{1,6}$ ]]; then
+                index=$((10#$input))
+                [ "$index" -lt 1 ] || [ "$index" -gt "${#domains[@]}" ] || break
+            fi
+            ui_warn "请输入 1-${#domains[@]} 之间的编号。"
+        done
+        proxy_site_menu "${domains[index-1]}"
+    done
+}
+
+#--------------------------------------------
 # 从当前 Caddyfile 中按块删除指定域名的 site 块
 # 用法：remove_proxy_block <域名>
 # 说明：域名按字面比较（不用正则，域名里的 . 不会被当成通配），
@@ -1131,11 +1247,11 @@ function remove_proxy_block() {
 #--------------------------------------------
 # 删除反向代理
 #   delete_reverse_proxy [域名] [ask|yes] [keep|delete|leave]
-#   设置过证书续签的域名会询问：保留证书（转为“仅证书”站点继续续签）或一起删除
+#   没给第三个参数时询问：只删反代，或连证书一起删
 #--------------------------------------------
 function delete_reverse_proxy() {
     local target=${1:-} confirm=${2:-ask} cert_mode=${3:-} upstream answer work line lineno=0 old_line=0
-    local wanted d span begin end rule_rc
+    local wanted d span begin end rule rule_rc keep_note
     if [ -z "$target" ]; then
         proxy_pick_domain '要删除哪一个' || return 1
         target=$PROXY_PICKED
@@ -1144,25 +1260,25 @@ function delete_reverse_proxy() {
         echo "错误：没有找到这个反代：$target"; return 1
     fi
     printf '\n'; ui_field '将删除：' "https://$target  →  $upstream"
-    certificate_automation_read "$target" >/dev/null 2>&1; rule_rc=$?
+    rule=$(certificate_automation_read "$target" 2>/dev/null); rule_rc=$?
     if [ -z "$cert_mode" ]; then
-        if [ "$rule_rc" = 0 ] && [ "$confirm" != yes ]; then
-            ui_sub '这个域名在脚本里设置过证书续签，证书要怎么处理？'
-            ui_item 1 '保留证书' '继续自动续签，以后再加反代可直接用'
-            ui_item 2 '证书一起删除' '同时清理 Caddy 里的证书文件'
+        # 有续签记录的转为“仅证书”站点；没有的只删反代，不建占位站点
+        if [ "$rule_rc" = 0 ]; then cert_mode=keep; else cert_mode=leave; fi
+        if [ "$confirm" != yes ]; then
+            case "$rule_rc:$rule" in
+                0:on*) keep_note='证书继续自动续签' ;;
+                0:*) keep_note='证书保留，自动续签仍是关闭的' ;;
+                *) keep_note='证书文件留着，但不再续签' ;;
+            esac
+            ui_item 1 '只删反代' "$keep_note"
+            ui_item 2 '连证书一起删' '同时清理 Caddy 里的证书文件'
             ui_item 0 '取消'
             ui_read answer '请选择：' || { ui_warn '输入结束，已取消。'; return 1; }
-            case "$answer" in
-                1) cert_mode=keep ;;
+            case "$(proxy_trim "$answer")" in
+                1) ;;
                 2) cert_mode=delete ;;
                 *) ui_sub '已取消，未改动。'; return 1 ;;
             esac
-        else
-            if [ "$rule_rc" = 0 ]; then cert_mode=keep; else cert_mode=leave; fi
-            if [ "$confirm" != yes ]; then
-                ui_read answer '确定删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
-                case "${answer,,}" in y|yes) ;; *) ui_sub '已取消，未改动。'; return 1 ;; esac
-            fi
         fi
     elif [ "$confirm" != yes ]; then
         ui_read answer '确定删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
@@ -1718,8 +1834,7 @@ function certificate_menu() {
                 fi ;;
             8) ui_page '取消域名复制'
                 if certificate_overview state && certificate_select_domain registered; then
-                    unregister_certificate_export "$CERT_SELECTED_DOMAIN" &&
-                        printf '复制登记已取消：%s（已复制出去的文件保留不动）\n' "$CERT_SELECTED_DOMAIN"
+                    certificate_copy_cancel "$CERT_SELECTED_DOMAIN"
                 fi ;;
             9) ui_page '立即同步'; certificate_overview full && sync_certificates ;;
             10) ui_page '查看域名日志'
@@ -2806,6 +2921,11 @@ certificate_copy_enable() {
     fi
 }
 
+certificate_copy_cancel() {
+    unregister_certificate_export "$1" &&
+        printf '复制登记已取消：%s（已复制出去的文件保留不动）\n' "$1"
+}
+
 # 单独申请证书时询问是否复制；只收集输入，申请成功后才提交。
 function certificate_collect_choice() {
     CERT_CHOICE=no; CERT_CHOSEN_DIRECTORY=''; CERT_DIRECTORY_IS_NEW=0
@@ -3343,9 +3463,14 @@ certificate_request_menu() {
 
 certificate_renewal_menu() {
     certificate_overview state && certificate_select_domain available || return 1
-    certificate_automation_describe "$CERT_SELECTED_DOMAIN" || return 1
+    certificate_renewal_domain "$CERT_SELECTED_DOMAIN"
+}
+
+# certificate_renewal_domain <域名>：显示并修改一个域名的续签设置
+certificate_renewal_domain() {
+    certificate_automation_describe "$1" || return 1
     certificate_renewal_choice || return 1
-    certificate_automation_set "$CERT_SELECTED_DOMAIN" "$CERT_RENEWAL_MODE" "$CERT_RENEWAL_DAYS"
+    certificate_automation_set "$1" "$CERT_RENEWAL_MODE" "$CERT_RENEWAL_DAYS"
 }
 
 #--------------------------------------------
@@ -4361,6 +4486,12 @@ EOF
   ecaddy cert dir /root/cert && ecaddy cert copy mail.example.com
 EOF
         ;;
+    info)
+        cat <<'EOF'
+用法：ecaddy info <你的域名>
+查看一个反代的后端、证书和复制状态。
+EOF
+        ;;
     status)
         cat <<'EOF'
 用法：ecaddy status
@@ -4425,6 +4556,7 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   edit <你的域名> <新后端>       只换后端，证书不变
   rm <你的域名>                  删除反代（可选保留或删除证书）
   ls                             列出所有反代及后端状态
+  info <你的域名>                查看一个反代的后端、证书和复制状态
 
   <你的域名>  访问者在浏览器里输入的地址（已解析到本机），不带 http:// 和端口
   <后端>      被反代的服务：3000（本机端口）、192.168.1.10:8080、https://example.org
@@ -4568,6 +4700,11 @@ ecaddy_cli() {
         ls|list)
             [ "${#args[@]}" = 0 ] || { ecaddy_usage_error ls 'ls 不需要参数。'; return 2; }
             show_reverse_proxies ;;
+        info)
+            [ "${#args[@]}" = 1 ] || { ecaddy_usage_error info '需要一个参数：<你的域名>。'; return 2; }
+            domain=$(ecaddy_domain_arg info "${args[0]}") || return $?
+            proxy_registry_upstream "$domain" >/dev/null || { certificate_error "没有找到这个反代：$domain"; return 1; }
+            proxy_site_summary "$domain" ;;
         cert)
             local sub=${args[0]:-}
             args=("${args[@]:1}")
@@ -4618,8 +4755,7 @@ ecaddy_cli() {
                     else certificate_copy_enable "$domain" no; fi ;;
                 uncopy)
                     domain=$(ecaddy_domain_arg cert "${args[0]:-}") || return $?
-                    unregister_certificate_export "$domain" &&
-                        printf '复制登记已取消：%s（已复制出去的文件保留不动）\n' "$domain" ;;
+                    certificate_copy_cancel "$domain" ;;
                 sync) sync_certificates "${args[0]:-}" ;;
                 log|logs)
                     domain=$(ecaddy_domain_arg cert "${args[0]:-}") || return $?
@@ -4664,7 +4800,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
@@ -4712,7 +4848,7 @@ while true; do
     ui_read opt '请输入选项: ' || break
     case "$opt" in
         1) ui_page '添加反向代理'; caddy_require_installed && proxy_add_wizard ;;
-        2) ui_page '查看反向代理'; show_reverse_proxies ;;
+        2) proxy_browse_menu || break; continue ;;
         3) ui_page '修改反向代理'; proxy_edit_wizard ;;
         4) ui_page '删除反向代理'; delete_reverse_proxy ;;
         5) certificate_menu; continue ;;

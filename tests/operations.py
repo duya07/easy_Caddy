@@ -294,7 +294,7 @@ def tty_pages():
     master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',48,40,0,0))
     proc=subprocess.Popen(['/usr/bin/bash',str(script)],stdin=slave,stdout=slave,stderr=slave,env=c.env,start_new_session=True)
     os.close(slave);chunks=[];buffer=b''
-    steps=[('请输入选项: ',b'6\n'),('按回车返回',b'\n'),('请输入选项: ',b'2\n'),('按回车返回',b'\n'),
+    steps=[('请输入选项: ',b'6\n'),('按回车返回',b'\n'),('请输入选项: ',b'2\n'),('输入编号管理，回车返回：',b'\n'),
            ('请输入选项: ',b'5\n'),('请选择 > ',b'6\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
            ('请选择 > ',b'0\n'),('请输入选项: ',b'0\n')]
     deadline=time.monotonic()+20
