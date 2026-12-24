@@ -85,7 +85,7 @@ class Fixture:
                         CERT_SYSTEMD_UNIT_DIR=str(self.root / 'units'),
                         LOG_SYSTEMD_UNIT_DIR=str(self.root / 'units'),
                         LOG_MANAGER_STATE_DIR=str(self.root / 'logs'),
-                        EASY_CADDY_CONFIG_DIR=str(self.root / 'state'),
+                        EASY_CADDY_CONFIG_DIR=str(self.root / 'state'), EASY_CADDY_UNDO_DIR=str(self.root / 'state/undo'),
                         CADDY_APT_KEYRING=str(self.root / 'keyring.gpg'), CADDY_APT_LIST=str(self.root / 'caddy.list'),
                         BACKUP_OUTPUT_DIR=str(self.root / 'home'),
                         DEPENDENCY_STATE_DIR=str(self.root / 'dependencies'), TERM='xterm-256color', LC_ALL='C.UTF-8')

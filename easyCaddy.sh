@@ -24,6 +24,7 @@ if [ "${EASY_CADDY_TEST_MODE:-0}" = 1 ]; then
     LOG_SYSTEMD_UNIT_DIR=${LOG_SYSTEMD_UNIT_DIR:-/etc/systemd/system}
     # 默认跟随 CERT_STATE_DIR，避免卸载测试清理到隔离目录之外
     EASY_CADDY_CONFIG_DIR=${EASY_CADDY_CONFIG_DIR:-$CERT_STATE_DIR}
+    EASY_CADDY_UNDO_DIR=${EASY_CADDY_UNDO_DIR:-$(dirname -- "$CERT_STATE_DIR")/undo}
     CADDY_APT_KEYRING=${CADDY_APT_KEYRING:-/usr/share/keyrings/caddy-stable-archive-keyring.gpg}
     CADDY_APT_LIST=${CADDY_APT_LIST:-/etc/apt/sources.list.d/caddy-stable.list}
     BACKUP_OUTPUT_DIR=${BACKUP_OUTPUT_DIR:-/root}
@@ -39,6 +40,7 @@ else
     LOG_MANAGER_STATE_DIR=/var/lib/easy-caddy/logs
     LOG_SYSTEMD_UNIT_DIR=/etc/systemd/system
     EASY_CADDY_CONFIG_DIR=/etc/easy-caddy
+    EASY_CADDY_UNDO_DIR=/etc/easy-caddy/undo
     CADDY_APT_KEYRING=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
     CADDY_APT_LIST=/etc/apt/sources.list.d/caddy-stable.list
     BACKUP_OUTPUT_DIR=/root
@@ -498,6 +500,86 @@ function caddy_validate_live_context() (
     fi
 )
 
+#--------------------------------------------
+# 撤销记录：只保留最近一次“添加、改后端、只删反代、访问密码”改动前的两份文件
+#   undo/record 是逐行的“键=值”，undo/caddyfile 和 undo/registry 是改动前的原文
+#   保存和清除都在 caddy_commit_transaction 持锁期间进行（清除也可单独调用）
+#--------------------------------------------
+undo_sha() { sha256sum < "$1" | cut -d' ' -f1; }
+
+undo_clear() { rm -rf -- "${EASY_CADDY_UNDO_DIR:?}"; }
+
+# undo_save <事务目录>：改动后的 sha256 取自候选文件，不重新读线上文件
+undo_save() (
+    umask 077
+    local work=$1 parent stage had=no
+    parent=$(dirname -- "$EASY_CADDY_UNDO_DIR")
+    certificate_controlled_path "$parent" 2>/dev/null && mkdir -p -- "$parent" || return 1
+    rm -rf -- "$parent"/.easy-caddy-undo.*
+    stage=$(mktemp -d "$parent/.easy-caddy-undo.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    [ ! -f "$work/had-registry" ] || had=yes
+    cp -- "$work/original.caddy" "$stage/caddyfile" && cp -- "$work/original.registry" "$stage/registry" || return 1
+    printf '%s\n' format=1 "time=$(date +%s)" "had_registry=$had" "action=$(cat -- "$work/undo-action")" \
+        "caddyfile=$(undo_sha "$stage/caddyfile")" "registry=$(undo_sha "$stage/registry")" \
+        "after_caddyfile=$(undo_sha "$work/candidate.caddy")" "after_registry=$(undo_sha "$work/candidate.registry")" > "$stage/record" || return 1
+    [ "$(grep -Ecx '(after_)?(caddyfile|registry)=[0-9a-f]{64}' "$stage/record")" = 4 ] || return 1
+    chmod 600 -- "$stage"/* && undo_clear && mv -T -- "$stage" "$EASY_CADDY_UNDO_DIR"
+)
+
+# undo_load：读出记录放到 UNDO_*；没有记录或记录损坏时返回 1
+undo_load() {
+    local dir=$EASY_CADDY_UNDO_DIR file sums
+    local -a rows
+    certificate_controlled_path "$dir" 2>/dev/null && [ -d "$dir" ] || return 1
+    for file in record caddyfile registry; do dependency_safe_record "$dir/$file" || return 1; done
+    mapfile -t rows < "$dir/record"
+    [ "${#rows[@]}" = 8 ] && [ "${rows[0]}" = format=1 ] && [[ "${rows[1]}" =~ ^time=[0-9]{1,12}$ ]] &&
+        [[ "${rows[2]}" =~ ^had_registry=(yes|no)$ ]] && [[ "${rows[3]}" =~ ^action=[^[:cntrl:]]+$ ]] || return 1
+    sums=$(printf '%s\n' "caddyfile=$(undo_sha "$dir/caddyfile")" "registry=$(undo_sha "$dir/registry")") || return 1
+    [ "$sums" = "${rows[4]}"$'\n'"${rows[5]}" ] || return 1
+    UNDO_TIME=${rows[1]#*=} UNDO_HAD_REGISTRY=${rows[2]#*=} UNDO_ACTION=${rows[3]#*=}
+    UNDO_AFTER_CADDYFILE=${rows[6]#after_caddyfile=} UNDO_AFTER_REGISTRY=${rows[7]#after_registry=}
+}
+
+# undo_current <Caddyfile> <登记>：这两份文件是否仍是那次改动之后的样子
+undo_current() {
+    [ -f "$1" ] && [ -f "$2" ] &&
+        [ "$(undo_sha "$1")" = "$UNDO_AFTER_CADDYFILE" ] && [ "$(undo_sha "$2")" = "$UNDO_AFTER_REGISTRY" ] && return 0
+    ui_warn '上次改动之后，配置又有变化，不能自动撤销。'
+    ui_sub '可以用 ecaddy caddyfile 手动改，或从备份恢复。'
+    return 1
+}
+
+# undo_last [yes]：撤销最近一次改动；yes 时不再确认
+undo_last() {
+    local confirm=${1:-ask} age work
+    if ! undo_load; then ui_warn '没有可以撤销的改动。'; return 1; fi
+    undo_current "$CADDYFILE" "$PROXY_CONFIG_FILE" || return 1
+    age=$((($(date +%s) - UNDO_TIME) / 60)); [ "$age" -ge 0 ] || age=0
+    ui_field '将撤销：' "$UNDO_ACTION（$age 分钟前）"
+    [ "$confirm" = yes ] || ui_confirm '确认撤销？[Y/n，回车=撤销]：' || return 1
+    work=$(mktemp -d) || return 1
+    if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
+    # 以快照为准再核对一次；快照之后的变化由提交时的检查挡住
+    if ! undo_current "$work/original.caddy" "$work/original.registry"; then sudo rm -rf "$work"; return 1; fi
+    if ! cp -- "$EASY_CADDY_UNDO_DIR/caddyfile" "$work/candidate.caddy" ||
+        ! cp -- "$EASY_CADDY_UNDO_DIR/registry" "$work/candidate.registry" ||
+        { [ "$UNDO_HAD_REGISTRY" = no ] && ! : > "$work/drop-registry"; }; then
+        echo '错误：读取撤销记录失败，未改动。'; sudo rm -rf "$work"; return 1
+    fi
+    caddy_commit_transaction "$work" || return 1
+    ui_ok "已撤销：$UNDO_ACTION"
+}
+
+# 菜单里改完后提示可以撤销；命令行不提示
+undo_hint() {
+    [ "${UI_MENU:-0}" = 1 ] && [ -f "$EASY_CADDY_UNDO_DIR/record" ] || return 0
+    ui_sub '改错了可以撤销：ecaddy undo'
+}
+
+# caddy_commit_transaction <事务目录>
+#   目录里可以放：undo-action（动作说明，有才留撤销记录）、drop-registry（提交后不留登记文件）
 function caddy_commit_transaction() (
     umask 077
     local work=$1
@@ -521,13 +603,20 @@ function caddy_commit_transaction() (
         echo "错误：提交 Caddyfile 失败。"
         caddy_restore_transaction "$work" 0; return 1
     fi
-    if ! sudo cp "$work/candidate.registry" "$PROXY_CONFIG_FILE"; then
+    if [ -f "$work/drop-registry" ]; then sudo rm -f -- "$PROXY_CONFIG_FILE"
+    else sudo cp "$work/candidate.registry" "$PROXY_CONFIG_FILE"; fi || {
         echo "错误：提交注册表失败。"
         caddy_restore_transaction "$work" 0; return 1
-    fi
+    }
     if ! sudo systemctl reload caddy; then
         echo "错误：Caddy reload 失败。"
         caddy_restore_transaction "$work" 1; return 1
+    fi
+    # 放锁之前更新撤销记录；没有动作说明的提交让旧记录失效
+    if [ ! -s "$work/undo-action" ]; then undo_clear
+    elif ! undo_save "$work"; then
+        undo_clear
+        ui_warn '这次改动没有留下撤销记录。'
     fi
     sudo rm -rf "$work"
     return 0
@@ -607,6 +696,8 @@ function apply_reverse_proxy() {
     } >> "$work/candidate.registry"; then
         echo "错误：生成候选注册表失败。"; sudo rm -rf "$work"; return 1
     fi
+    if [ "$old_line" != 0 ]; then printf '把 %s 的后端改为 %s\n' "$domain" "$upstream"
+    else printf '添加 %s\n' "$domain"; fi > "$work/undo-action"
     caddy_commit_transaction "$work" || return 1
     if [ "$replaced" = 1 ]; then
         ui_ok "反向代理修改成功：https://${domain} → ${upstream}"
@@ -951,12 +1042,14 @@ function proxy_wizard() {
         # 只换后端：证书、复制登记都不动
         ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
         ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
-        apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace
-        return $?
+        apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace || return 1
+        undo_hint
+        return 0
     fi
     ui_confirm '确认添加？[Y/n，回车=添加]：' || return 1
     apply_reverse_proxy "$domain" "$PROXY_BACKEND" || return 1
     ui_sub '要把证书给其它程序用：证书管理 → 7。'
+    undo_hint
     certificate_after_proxy "$domain" keep
 }
 
@@ -1020,7 +1113,8 @@ function proxy_edit_domain() {
     proxy_show_plan "$domain" "$PROXY_BACKEND"
     printf '\n'
     ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
-    apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace
+    apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace || return 1
+    undo_hint
 }
 
 #--------------------------------------------
@@ -1259,6 +1353,8 @@ proxy_auth_commit() {
     } > "$work/candidate.caddy"; then
         echo '错误：生成候选配置失败。'; sudo rm -rf "$work"; return 1
     fi
+    if [ -n "$hash" ]; then printf '设置 %s 的访问密码\n' "$domain"
+    else printf '取消 %s 的访问密码\n' "$domain"; fi > "$work/undo-action"
     caddy_commit_transaction "$work"
 }
 
@@ -1593,6 +1689,8 @@ function delete_reverse_proxy() {
     if ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
         echo "错误：生成候选注册表失败。"; sudo rm -rf "$work"; return 1
     fi
+    # 连证书一起删时不留撤销记录：反代能退回来，证书退不回来
+    [ "$cert_mode" = delete ] || printf '删除 %s\n' "$target" > "$work/undo-action"
     caddy_commit_transaction "$work" || return 1
     ui_ok "反向代理删除成功：https://$target"
     case "$cert_mode" in
@@ -1600,6 +1698,7 @@ function delete_reverse_proxy() {
         delete) certificate_remove "$target" yes || return 1 ;;
         *) ui_sub "如果这个域名的证书也不要了：证书管理 → 删除证书。" ;;
     esac
+    [ "$cert_mode" = delete ] || undo_hint
     return 0
 }
 
@@ -1636,7 +1735,7 @@ backup_create() (
     for path in "$CADDY_CONFIG_DIR" "$EASY_CADDY_CONFIG_DIR" "$PROXY_CONFIG_FILE"; do
         [ ! -L "$path" ] || { certificate_error "符号链接不能备份：$path"; return 1; }
         [ -e "$path" ] || continue
-        find "${path#/}" \( -name '*.easy-caddy.lock' -o -name sync.lock -o -name automation.lock \
+        find "${path#/}" \( -path "${EASY_CADDY_UNDO_DIR#/}" -o -name '*.easy-caddy.lock' -o -name sync.lock -o -name automation.lock \
             -o -name '.easy-caddy-*' -o -name 'Caddyfile.candidate.*' -o -name 'Caddyfile.restore.*' \
             -o -name '.directory.*' -o -name '.domains.*' -o -name '.rule.*' -o -name '.candidate.*' \) -prune \
             -o \( -type f -o -type d -o -type l \) -print0 || return 1
@@ -2068,6 +2167,7 @@ show_menu() {
     ui_item 13 '检查 / 更新脚本' '不影响配置与证书'
     ui_item 14 '卸载 Caddy' '删除配置' '31'
     ui_item 15 '依赖卸载' '默认只卸本脚本装的'
+    ui_item 18 '撤销上次改动'
     printf '\n'
     ui_item 0 '退出'
     printf '\n'
@@ -3857,6 +3957,7 @@ certificate_remove() {
             rm -rf -- "$dir" || { certificate_error "删除失败：$dir"; failed=1; }
         done <<< "$dirs"
     fi
+    undo_clear
     if [ "$failed" != 0 ]; then
         echo "错误：证书已部分删除，请根据上面的提示检查。"; return 1
     fi
@@ -4793,6 +4894,12 @@ EOF
   ecaddy auth app.example.com --user me < 密码文件
 EOF
         ;;
+    undo)
+        cat <<'EOF'
+用法：ecaddy undo [-y]
+撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。
+EOF
+        ;;
     status)
         cat <<'EOF'
 用法：ecaddy status
@@ -4859,6 +4966,7 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   ls                             列出所有反代及后端状态
   info <你的域名>                查看一个反代的后端、证书和复制状态
   auth <你的域名>                给网站加访问密码，或用 --off 取消
+  undo                           撤销最近一次添加、修改、删除或密码改动
 
   <你的域名>  访问者在浏览器里输入的地址（已解析到本机），不带 http:// 和端口
   <后端>      被反代的服务：3000（本机端口）、192.168.1.10:8080、https://example.org
@@ -5040,6 +5148,11 @@ ecaddy_cli() {
                 [ "$rc" != 3 ] || rc=0
                 return "$rc"
             fi ;;
+        undo)
+            [ "${#args[@]}" = 0 ] || { ecaddy_usage_error undo 'undo 不需要参数。'; return 2; }
+            [ "$yes" = yes ] || ui_interactive || { ecaddy_usage_error undo '不在终端里运行时，需要加 -y。'; return 2; }
+            ecaddy_need_caddy || return 1
+            undo_last "$yes" ;;
         cert)
             local sub=${args[0]:-}
             args=("${args[@]:1}")
@@ -5135,7 +5248,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info auth cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info auth undo cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
@@ -5178,6 +5291,7 @@ fi
 #--------------------------------------------
 ecaddy_ensure_installed
 certificate_worker_refresh
+UI_MENU=1
 while true; do
     show_menu
     ui_read opt '请输入选项: ' || break
@@ -5201,6 +5315,7 @@ while true; do
             if [ "$update_result" = 10 ]; then exit 0; fi ;;
         14) ui_page '卸载 Caddy'; remove_caddy ;;
         15) ui_page '依赖卸载'; dependency_uninstall_menu ;;
+        18) ui_page '撤销上次改动'; undo_last ;;
         0|q|Q) printf '退出脚本。\n'; exit 0 ;;
         '') continue ;;
         *) ui_page '选项提示'; ui_warn "没有选项 $opt，请输入菜单里的编号。" ;;

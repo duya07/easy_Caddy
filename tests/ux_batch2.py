@@ -313,7 +313,7 @@ def auth_no_leak(c):
     c.config.write_text(c.config.read_text().replace('respond "after"', 'nosuch'))
     p = auth(c, '--user', 'me')
     check(p.returncode == 1, p)
-    check('hash-password' in (c.root / 'commands.trace').read_text() and len(list((c.root / 'trash').iterdir())) > 3, 'the recorder works')
+    check(b'hash-password' in (c.root / 'commands.trace').read_bytes() and len(list((c.root / 'trash').iterdir())) > 3, 'the recorder works')
     for path in c.root.rglob('*'):
         if path.is_file() and not path.is_symlink():
             data = path.read_bytes()
@@ -472,6 +472,144 @@ def real_caddy(c):
         server.shutdown()
 
 
+# H: undo.
+NOTHING, CHANGED = '没有可以撤销的改动。', '上次改动之后，配置又有变化，不能自动撤销。'
+HINT = '  改错了可以撤销：ecaddy undo\n'
+
+
+def both(c):
+    return c.config.read_bytes(), c.registry.read_bytes() if c.registry.exists() else None
+
+
+def undo_round_trips(c):
+    site(c, policy_block() + proxy(LOCAL))
+    rule(c, 'on 30 waiting')
+    for args, action in [(('add', 'new.test', '18085'), '添加 new.test'), (('edit', 'alpha.test', REMOTE), '把 alpha.test 的后端改为 ' + REMOTE),
+                         (('rm', 'alpha.test', '-y'), '删除 alpha.test'), (('auth', 'alpha.test', '--user', 'me'), '设置 alpha.test 的访问密码')]:
+        before = both(c)
+        p = c.cli(*args, stdin=PASSWORD)
+        check(p.returncode == 0 and both(c) != before and HINT not in p.stdout, args, p)
+        record = c.state / 'undo'
+        check(record.stat().st_mode & 0o777 == 0o700 and all(x.stat().st_mode & 0o777 == 0o600 for x in record.iterdir()), 'modes')
+        if args[0] == 'auth':
+            first = both(c)
+            check(c.cli('auth', 'alpha.test', '--off').returncode == 0 and both(c) == before, 'off')
+            p = c.cli('undo', '-y')
+            check(p.returncode == 0 and '已撤销：取消 alpha.test 的访问密码' in p.stdout and both(c) == first, p)
+            check(c.cli('auth', 'alpha.test', '--off').returncode == 0 and c.cli(*args, stdin=PASSWORD).returncode == 0, 'again')
+        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('确认撤销？[Y/n，回车=撤销]：', '\n')], size=(24, 100))
+        check(code == 0 and '  将撤销： ' + action + '（0 分钟前）\n' in out and '  ✓ 已撤销：' + action + '\n' in out, args, out)
+        check(both(c) == before and not record.exists(), 'byte for byte, once', args)
+        p = c.cli('undo', '-y')
+        check(p.returncode == 1 and NOTHING in p.stdout and both(c) == before, p)
+    # Without a registry file before the change there is none afterwards either.
+    c.registry.unlink()
+    before = both(c)
+    check(c.cli('add', 'new.test', '18085').returncode == 0 and c.registry.exists(), 'add')
+    check(c.cli('undo', '-y').returncode == 0 and both(c) == before, 'registry must be gone again')
+
+
+def undo_asks_first(c):
+    add_site(c)
+    before = both(c)
+    p = c.cli('undo')
+    check(p.returncode == 2 and '-y' in p.stderr and both(c) == before, p)
+    check(c.cli('undo', 'extra', '-y').returncode == 2, 'no arguments')
+    for answer in ['n\n', '\x04']:
+        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('确认撤销？', answer)])
+        check(code == 1 and '已取消' in out and both(c) == before, out)
+    p = menu(c, '18\n\n0\n')
+    check('✓ 已撤销：添加 alpha.test' in p.stdout and both(c) != before, p)
+
+
+def undo_menu_hint(c):
+    p = menu(c, '1\nalpha.test\n18080\n\n3\n1\n18081\n\n4\n1\n1\n0\n')
+    check(p.stdout.count(HINT) == 3, p.stdout)
+    add_site(c)
+    p = menu(c, '4\n1\n2\n0\n')
+    check('反向代理删除成功' in p.stdout and HINT not in p.stdout and not (c.state / 'undo').exists(), p)
+
+
+def undo_refusals(c):
+    site(c, proxy(LOCAL))
+    record = c.state / 'undo'
+
+    def fresh():
+        c.config.write_bytes(text)
+        c.registry.write_bytes(registry)
+        check(c.cli('edit', 'alpha.test', '18090').returncode == 0, 'fixture')
+        return both(c)
+    text, registry = both(c)
+    # Any later change of either file, and the background task that rewrites the certificate settings.
+    for change in [lambda: c.config.write_bytes(c.config.read_bytes() + b'\n'), lambda: c.registry.write_bytes(c.registry.read_bytes() + b'\n'),
+                   lambda: c.registry.unlink(), lambda: c.cli('cert', 'renew', 'alpha.test', '--days', '20')]:
+        done = fresh()
+        change()
+        now = both(c)
+        check(now != done, 'changed')
+        p = c.cli('undo', '-y')
+        check(p.returncode == 1 and '  ! ' + CHANGED + '\n  可以用 ecaddy caddyfile 手动改，或从备份恢复。\n' in p.stdout and both(c) == now, p)
+    # A damaged record is not used.
+    for damage in [lambda: (record / 'caddyfile').write_text('respond "x"\n'), lambda: (record / 'registry').write_text(''), lambda: (record / 'record').write_text(''),
+                   lambda: (record / 'record').write_text((record / 'record').read_text().replace('format=1', 'format=2')),
+                   lambda: (record / 'record').unlink(), lambda: (record / 'record').chmod(0o666), lambda: os.chown(record, 65534, 65534)]:
+        done = fresh()
+        damage()
+        p = c.cli('undo', '-y')
+        check(p.returncode == 1 and NOTHING in p.stdout and both(c) == done, p)
+        os.chown(record, 0, 0)
+    # Deleting certificates makes the last change impossible to take back completely.
+    c.certificate('other.test')
+    fresh()
+    check(c.cli('cert', 'rm', 'other.test', '-y').returncode == 0 and not record.exists(), 'certificate removed')
+    fresh()
+    check(c.cli('rm', 'alpha.test', '--delete-cert', '-y').returncode == 0 and not record.exists(), 'with certificate')
+
+
+def undo_failures(c):
+    site(c, proxy(LOCAL))
+    check(c.cli('edit', 'alpha.test', '18090').returncode == 0, 'fixture')
+    record = c.state / 'undo'
+
+    def saved():
+        return {x.name: x.read_bytes() for x in record.iterdir()}
+    keep, state = saved(), both(c)
+    # A change that fails leaves the previous record alone; so does an undo that fails.
+    c.tool('systemctl', '[ "$1" != reload ] || [ -e "$UX_ROOT/second" ] || { : > "$UX_ROOT/second"; exit 1; }\ncase "$1" in is-active) echo active;; show) echo 0;; esac')
+    for args in [('edit', 'alpha.test', '18091'), ('undo', '-y')]:
+        (c.root / 'second').unlink(missing_ok=True)
+        p = c.cli(*args)
+        check(p.returncode == 1 and '原配置和注册表已恢复' in p.stdout and saved() == keep and both(c) == state, args, p)
+    # Saving fails: the change stands, the old record must not survive it.
+    c.tool('sha256sum', 'exit 1')
+    p = c.cli('edit', 'alpha.test', '18092')
+    check(p.returncode == 0 and '这次改动没有留下撤销记录。' in p.stdout and not record.exists(), p)
+    (c.root / 'bin/sha256sum').unlink()
+    check(c.cli('edit', 'alpha.test', '18093').returncode == 0 and record.exists(), 'record again')
+    c.tool('chmod', 'exit 1')
+    p = c.cli('edit', 'alpha.test', '18094')
+    check(p.returncode == 0 and '  ! 这次改动没有留下撤销记录。\n' in p.stdout and '反向代理修改成功' in p.stdout, p)
+    check(not record.exists() and not list(c.state.glob('.easy-caddy-undo.*')) and '18094' in c.config.read_text(), 'no stale record')
+
+
+def undo_locking(c):
+    add_site(c)
+    state = both(c)
+    with open(str(c.config) + '.easy-caddy.lock') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = c.cli('undo', '-y')
+        check(p.returncode == 1 and both(c) == state and (c.state / 'undo').exists(), p)
+        # Two at once: both read the record while neither can commit yet.
+        argv = ['/bin/bash', str(c.suite.script), 'undo', '-y']
+        runs = [subprocess.Popen(argv, env=c.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(2)]
+        time.sleep(4)
+        check(all(x.poll() is None for x in runs), 'both must be waiting')
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        outputs = [x.communicate(timeout=40)[0] for x in runs]
+    check(sorted(x.returncode for x in runs) == [0, 1] and sum('已撤销' in x for x in outputs) == 1, outputs)
+    check('alpha.test' not in c.config.read_text() and not (c.state / 'undo').exists(), 'undone once')
+
+
 CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('i1-edit-adds-missing-site-again', edit_missing_site),
          ('i1-complex-site-still-refused', complex_site_refused),
@@ -489,7 +627,13 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('e1-damaged-or-handwritten-settings', auth_segment_checks),
          ('e3-shown-in-info-list-and-page', auth_shown),
          ('e2-kept-by-every-writer', auth_survives),
-         ('e3-real-caddy-asks-for-password', real_caddy)]
+         ('e3-real-caddy-asks-for-password', real_caddy),
+         ('h-each-action-round-trip', undo_round_trips),
+         ('h-asks-first', undo_asks_first),
+         ('h-menu-hint', undo_menu_hint),
+         ('h-later-changes-and-damaged-records', undo_refusals),
+         ('h-failures-and-records', undo_failures),
+         ('h-lock-and-two-at-once', undo_locking)]
 
 
 def main():
