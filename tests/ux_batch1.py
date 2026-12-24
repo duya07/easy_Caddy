@@ -161,9 +161,102 @@ def sync_stress(c):
     check(p.stdout.strip() == 'fail=0', p.stdout, p.stderr[-500:])
 
 
+# A2: the background snapshot follows the script without touching units or services.
+WARN_REFRESH = '! 后台证书任务没能更新到新版，仍按旧版运行。'
+
+
+def versioned(c, version):
+    lines = c.suite.script.read_text(encoding='utf-8').split('\n')
+    index = next(i for i, x in enumerate(lines) if x.startswith("SCRIPT_VERSION='"))
+    lines[index] = "SCRIPT_VERSION='" + version + "'"
+    return '\n'.join(lines).encode()
+
+
+def install_worker(c, data):
+    path = c.root / 'worker/easyCaddy.sh'
+    path.write_bytes(data)
+    path.chmod(0o700)
+    return path
+
+
+def worker_refresh(c):
+    current = c.suite.script.read_bytes()
+    for unit in ['easy-caddy-cert-sync.service', 'easy-caddy-cert-sync.timer']:
+        (c.root / 'units' / unit).write_text('unit marker\n')
+    for run in [lambda: c.cli('version'), lambda: c.execute(['/bin/bash', c.suite.script], '0\n')]:
+        worker = install_worker(c, versioned(c, '0.9.0'))
+        inode = worker.stat().st_ino
+        p = run()
+        check(p.returncode == 0 and worker.read_bytes() == current, p)
+        check(worker.stat().st_ino != inode and worker.stat().st_mode & 0o777 == 0o700, 'atomic replacement')
+    # The installed command itself (source == target) must refresh too.
+    command = c.root / 'bin/ecaddy'
+    command.write_bytes(current)
+    command.chmod(0o755)
+    c.env['ECADDY_BIN'] = str(command)
+    worker = install_worker(c, versioned(c, '0.9.0'))
+    p = c.execute([command, 'version'])
+    check(p.returncode == 0 and worker.read_bytes() == current, p)
+    check([x.name for x in (c.root / 'worker').iterdir()] == ['easyCaddy.sh'], 'no temporary files')
+    check(all(x.read_text() == 'unit marker\n' for x in (c.root / 'units').iterdir()), 'units untouched')
+    trace = c.root / 'service.trace'
+    check(not trace.exists() or all(x.startswith('is-active') for x in trace.read_text().splitlines()), 'no service calls')
+
+
+def worker_untouched(c):
+    c.cli('version')
+    worker = c.root / 'worker/easyCaddy.sh'
+    check(not worker.exists(), 'must not create a snapshot')
+    same = c.suite.script.read_bytes() + b'\n# same version marker\n'
+    foreign = versioned(c, '0.9.0').replace(b'# EASY_CADDY_SCRIPT_ID=duya07/easy_Caddy', b'# another-script')
+    for data in [same, versioned(c, '99.0.0'), foreign]:
+        install_worker(c, data)
+        check(c.cli('version').returncode == 0 and worker.read_bytes() == data, 'snapshot must stay')
+    old = versioned(c, '0.9.0')
+    install_worker(c, old)
+    os.chown(worker, 65534, 65534)
+    check(c.cli('version').returncode == 0 and worker.read_bytes() == old, 'foreign owner')
+    worker.unlink()
+    victim = c.root / 'victim'
+    victim.write_bytes(old)
+    worker.symlink_to(victim)
+    check(c.cli('version').returncode == 0 and worker.is_symlink() and victim.read_bytes() == old, 'symlink')
+    worker.unlink()
+    install_worker(c, old)
+    for entry in ['--sync-certificates', '--certificate-maintenance']:
+        check(c.cli(entry).returncode == 0 and worker.read_bytes() == old, entry)
+
+
+def worker_refresh_failure(c):
+    old = versioned(c, '0.9.0')
+    worker = install_worker(c, old)
+    c.tool('mv', 'exit 77')
+    p = c.cli('version')
+    check(p.returncode == 0 and p.stdout.startswith('easy_Caddy ') and worker.read_bytes() == old, p)
+    check(p.stderr.strip() == WARN_REFRESH, p.stderr)
+    check([x.name for x in worker.parent.iterdir()] == ['easyCaddy.sh'], 'temporary file left')
+
+
+def worker_refresh_after_update(c):
+    source = c.root / 'local.sh'
+    source.write_bytes(c.suite.script.read_bytes())
+    remote = c.root / 'remote.sh'
+    remote.write_bytes(versioned(c, '99.0.0'))
+    worker = install_worker(c, versioned(c, '0.9.0'))
+    c.tool('curl', 'while [ "$#" -gt 0 ]; do case "$1" in --output) shift; out=$1;; esac; shift; done\n'
+           'cat -- "$UX_ROOT/remote.sh" > "$out"')
+    p = c.execute(['/bin/bash', source, '--update'], 'y\n')
+    check(p.returncode == 0 and '更新成功' in p.stdout and source.read_bytes() == remote.read_bytes(), p)
+    check(worker.read_bytes() == remote.read_bytes() and '仍按原版运行' not in p.stdout, p)
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
-         ('a1-nested-read-stress', sync_stress)]
+         ('a1-nested-read-stress', sync_stress),
+         ('a2-worker-refreshed-from-menu-and-command', worker_refresh),
+         ('a2-worker-left-alone-when-not-eligible', worker_untouched),
+         ('a2-refresh-failure-only-warns', worker_refresh_failure),
+         ('a2-script-update-refreshes-worker', worker_refresh_after_update)]
 
 
 def main():

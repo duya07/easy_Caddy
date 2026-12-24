@@ -3839,9 +3839,7 @@ script_update() (
         printf '\n更新成功：%s → %s。\n备份：%s\n请重新运行：bash "%s"\n' "$SCRIPT_VERSION" "$remote_version" "$backup" "$target"
         [ ! -x "${ECADDY_BIN:-/nonexistent}" ] || printf '已安装的 ecaddy 会在下次以 root 运行新脚本时自动更新。\n'
     fi
-    if [ -f "$CERT_WORKER_INSTALL_DIR/easyCaddy.sh" ]; then
-        printf '证书后台快照仍按原版运行；需要刷新时，可重新开启一次证书复制或保存续签设置。\n'
-    fi
+    certificate_worker_refresh "$target" "$remote_version"
     return 10
 )
 
@@ -3869,6 +3867,28 @@ ecaddy_ensure_installed() {
     else
         rm -f -- "$target.tmp.$$"
     fi
+    return 0
+}
+
+# certificate_worker_refresh [来源脚本] [来源版本]：把后台任务用的脚本快照换成新版
+# 只替换已存在、root 所有、属于本项目且版本更低的快照；不创建，不改 unit，不重启任何东西。
+# 失败只警告，不影响主操作。
+certificate_worker_refresh() {
+    local source=${1:-${BASH_SOURCE[0]}} version=${2:-$SCRIPT_VERSION} current stage=''
+    local worker=$CERT_WORKER_INSTALL_DIR/easyCaddy.sh
+    [ "$EUID" = 0 ] && [ -e "$worker" ] || return 0
+    dependency_safe_record "$worker" && grep -Fxq '# EASY_CADDY_SCRIPT_ID=duya07/easy_Caddy' "$worker" || return 0
+    current=$(script_version_from_file "$worker") || current=0.0.0
+    [ "$(script_version_compare "$current" "$version")" = -1 ] || return 0
+    if certificate_controlled_path "$CERT_WORKER_INSTALL_DIR" >/dev/null 2>&1 &&
+        stage=$(mktemp "$CERT_WORKER_INSTALL_DIR/.easyCaddy.XXXXXX" 2>/dev/null) &&
+        cat -- "$source" 2>/dev/null > "$stage" && chmod 700 -- "$stage" &&
+        [ "$(script_version_from_file "$stage")" = "$version" ] && cmp -s -- "$source" "$stage" &&
+        mv -fT -- "$stage" "$worker" 2>/dev/null; then
+        return 0
+    fi
+    [ -z "$stage" ] || rm -f -- "$stage"
+    ui_warn '后台证书任务没能更新到新版，仍按旧版运行。' >&2
     return 0
 }
 
@@ -4246,6 +4266,7 @@ if [ "$#" -gt 0 ]; then
             exit "$maintenance_result" ;;
         -*) certificate_error "未知参数：$1"; printf '运行 ecaddy -h 查看用法。\n' >&2; exit 2 ;;
         *) ecaddy_ensure_installed
+            certificate_worker_refresh
             ecaddy_cli "$@"; exit $? ;;
     esac
 fi
@@ -4254,6 +4275,7 @@ fi
 # 主循环
 #--------------------------------------------
 ecaddy_ensure_installed
+certificate_worker_refresh
 while true; do
     show_menu
     ui_read opt '请输入选项: ' || break
