@@ -666,6 +666,91 @@ def narrow_menu(c):
     check(len((c.root / 'stty.trace').read_text().split()) <= 3, 'width read more than once per page')
 
 
+# A7: choosing an entry never probes; viewing probes concurrently and keeps the order.
+def slow_backends(c, count):
+    c.registry.write_text(''.join(f'site{i}.test -> http://192.0.2.{i}:8080\n' for i in range(1, count + 1)))
+    # Later entries answer first, so ordering must come from the registry.
+    c.tool('curl', 'url="${@: -1}"; n=${url#http://192.0.2.}; n=${n%%:*}\necho "$n" >> "$UX_ROOT/probe.trace"\n'
+           'case "$n" in 1) sleep 1.5;; *) sleep 0.5;; esac\n[ $((n % 2)) = 1 ]')
+
+
+def no_probe_when_choosing(c):
+    slow_backends(c, 3)
+    for function in ['proxy_edit_wizard', 'delete_reverse_proxy']:
+        p = c.call(function, '0\n')
+        check('site3.test' in p.stdout and '可达' not in p.stdout and not (c.root / 'probe.trace').exists(), function, p)
+
+
+def concurrent_probe(c):
+    slow_backends(c, 40)
+    for run in [lambda: c.cli('ls'), lambda: menu(c, '2\n0\n')]:
+        (c.root / 'probe.trace').unlink(missing_ok=True)
+        began = time.monotonic()
+        p = run()
+        elapsed = time.monotonic() - began
+        rows = re.findall(r'https://site(\d+)\.test\n +→ http://192\.0\.2\.(\d+):8080 .*(●|○) (可达|不可达)\n', p.stdout)
+        check([int(x[0]) for x in rows] == list(range(1, 41)), p.stdout)
+        check(all(x[0] == x[1] and x[3] == ('可达' if int(x[0]) % 2 else '不可达') for x in rows), rows)
+        check(elapsed < 6 and len((c.root / 'probe.trace').read_text().split()) == 40, elapsed)
+
+
+# A8
+def domain_logs(c):
+    c.registry.write_text('example.com -> http://127.0.0.1:18080\n')
+    keep = ['{"identifier":"example.com"}', 'obtain EXAMPLE.COM: failed', 'app.example.com then example.com', 'example.com']
+    drop = ['app.example.com only', 'example.com.evil.test', 'my-example.com', 'example.community', 'xexample.com', 'example.com-old', 'exampleXcom']
+    (c.root / 'journal').write_text('\n'.join(keep + drop) + '\n')
+    (c.state / 'sync.log').write_text('T1 [example.com] synced mine\nT2 [app.example.com] synced other\nT3 [app.example.com] error see [example.com]\n')
+    p = c.cli('cert', 'log', 'example.com')
+    check(p.returncode == 0 and p.stdout.splitlines()[1:] == ['T1 [example.com] synced mine'] + keep, p.stdout)
+
+
+def domain_selection(c):
+    c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
+    (c.root / 'journal').write_text('alpha.test entry\n')
+    for text in ['8\n4\n  alpha.test \n0\n0\n', '5\n10\n 1 \n0\n0\n']:
+        p = menu(c, text)
+        check('alpha.test entry' in p.stdout and '  › 请选择域名编号或输入域名（0 取消）：' in p.stdout, p.stdout)
+        page = p.stdout[p.stdout.index('按域名查看日志\n' if text[0] == '8' else '查看域名日志\n  -'):p.stdout.index('域名日志：')]
+        check(page.count('alpha.test') == 1, 'listed twice', page)
+
+
+def backend_hint(c):
+    p = c.call('proxy_show_plan alpha.test http://127.0.0.1:1')
+    check('! 本机端口 1 现在没有服务在监听；可以先保存，后端启动后就能访问。' in p.stdout, p.stdout)
+
+
+HELP = {'status': '用法：ecaddy status\n查看 Caddy 是否在运行，以及最近几行日志。\n',
+        'restart': '用法：ecaddy restart\n重启 Caddy，所有站点会中断 1-2 秒。只是改了配置时用 ecaddy reload，不会中断。\n',
+        'reload': '用法：ecaddy reload\n重新加载 Caddyfile，站点不中断。配置有错时继续使用旧配置。\n',
+        'check': '用法：ecaddy check\n检查 Caddyfile 有没有写错，不会生效，也不会改动文件。\n',
+        'caddyfile': '用法：ecaddy caddyfile\n用编辑器修改 Caddyfile。保存后先检查，通过才生效；没通过时原配置不变。\n'
+                     '默认用 nano，没有则用 vi；想换编辑器：EDITOR=vim ecaddy caddyfile\n',
+        'install': '用法：ecaddy install\n从 Caddy 官方软件源安装 Caddy。已经安装时只显示版本。\n',
+        'update': '用法：ecaddy update [--check]\n更新这个脚本，不影响反代、证书和 Caddy 本身。更新前会备份旧脚本。\n'
+                  '  --check   只检查有没有新版本\n',
+        'version': '用法：ecaddy version\n显示脚本版本。\n'}
+
+
+def command_help(c):
+    for command, text in HELP.items():
+        for args in [(command, '-h'), (command, '--help'), ('help', command)]:
+            p = c.cli(*args)
+            check(p.returncode == 0 and p.stdout == text and p.stderr == '', args, p)
+    check(not (c.root / 'service.trace').exists(), 'help must not act')
+
+
+# B6
+def suggestions(c):
+    for args, wanted in [(['ad'], 'add'), (['lst'], 'ls'), (['statsu'], 'status'), (['relaod'], 'reload'), (['udpate'], 'update'),
+                         (['cert', 'renwe'], 'cert renew'), (['cert', 'cpoy'], 'cert copy'), (['cert', 'unknown'], None),
+                         (['l'], None), (['zz'], None), (['something'], None), (['a' * 5000], None)]:
+        p = c.cli(*args)
+        found = re.findall('^你是不是想用：ecaddy (.*)$', p.stdout + p.stderr, re.M)
+        check(p.returncode == 2 and found == ([wanted] if wanted else []), args, p)
+    check(not (c.root / 'service.trace').exists(), 'suggestion must not run anything')
+
+
 CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a1-real-failure-still-reported', sync_real_failure),
          ('a1-nested-read-stress', sync_stress),
@@ -689,7 +774,14 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a6-wrap-by-display-width', wrap_text),
          ('a6-width-sources-and-rule-limits', width_sources),
          ('a6-symbol-widths', width_table),
-         ('a6-menu-fits-narrow-terminal', narrow_menu)]
+         ('a6-menu-fits-narrow-terminal', narrow_menu),
+         ('a7-choosing-does-not-probe', no_probe_when_choosing),
+         ('a7-viewing-probes-concurrently-in-order', concurrent_probe),
+         ('a8-logs-match-whole-domain', domain_logs),
+         ('a8-domain-selection-trims-and-lists-once', domain_selection),
+         ('a8-backend-not-listening-hint', backend_hint),
+         ('a8-command-help', command_help),
+         ('b6-command-suggestions', suggestions)]
 
 
 def main():

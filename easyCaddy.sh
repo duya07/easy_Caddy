@@ -847,7 +847,7 @@ function proxy_show_plan() {
     if upstream_is_loopback "$upstream"; then
         port=$(loopback_port "$upstream")
         if [ "$(check_port_running "$port")" != 运行中 ]; then
-            ui_warn "本机端口 $port 现在没有服务在监听；反代会先加上，后端启动后即可访问。"
+            ui_warn "本机端口 $port 现在没有服务在监听；可以先保存，后端启动后就能访问。"
         fi
     fi
 }
@@ -921,7 +921,7 @@ function proxy_pick_domain() {
         ui_sub '还没有添加任何反向代理。'
         return 1
     fi
-    proxy_print_registry_table
+    proxy_print_registry_table no
     printf '\n'
     ui_read input "$prompt（编号或域名，0 取消）：" || { ui_warn '输入结束，已取消。'; return 1; }
     input=$(proxy_trim "$input")
@@ -991,20 +991,37 @@ function ui_status_paint() {
     esac
 }
 
-# proxy_print_registry_table [yes|no]：编号与 proxy_pick_domain 一致；yes 时探测后端
-function proxy_print_registry_table() {
-    local probe=${1:-yes} line domain upstream index=0
+# proxy_print_registry_table <yes|no>：编号与 proxy_pick_domain 一致
+#   yes 时探测后端：同时开始（最多 32 个一批），按登记顺序输出
+proxy_print_registry_table() (
+    local probe=$1 line upstream index work='' status
+    local -a lines=() pids=()
     [ -f "$PROXY_CONFIG_FILE" ] && [ ! -L "$PROXY_CONFIG_FILE" ] || return 0
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" == *' -> '* ]] || continue
-        index=$((index+1)); domain=${line%% -> *}; upstream=${line#* -> }
-        printf ' %3s  ' "$index"; ui_paint '1;96' "https://$domain"; printf '\n'
+        [[ "$line" == *' -> '* ]] && lines+=("$line")
+    done < "$PROXY_CONFIG_FILE"
+    if [ "$probe" = yes ]; then
+        work=$(mktemp -d) || return 1
+        trap 'rm -rf -- "$work"' EXIT
+    fi
+    for index in "${!lines[@]}"; do
+        if [ "$probe" = yes ] && [ $((index % 32)) = 0 ]; then
+            for ((status = index; status < index + 32 && status < ${#lines[@]}; status++)); do
+                proxy_backend_status "${lines[status]#* -> }" > "$work/$status" 2>/dev/null &
+                pids[status]=$!
+            done
+        fi
+        upstream=${lines[index]#* -> }
+        printf ' %3s  ' "$((index + 1))"; ui_paint '1;96' "https://${lines[index]%% -> *}"; printf '\n'
         printf '       '; ui_paint 90 '→ '; printf '%s  ' "$upstream"
         ui_paint 90 "$(proxy_upstream_label "$upstream")"
-        if [ "$probe" = yes ]; then printf '  '; ui_status_paint "$(proxy_backend_status "$upstream")"; fi
+        if [ "$probe" = yes ]; then
+            wait "${pids[index]}" 2>/dev/null
+            printf '  '; ui_status_paint "$(cat -- "$work/$index")"
+        fi
         printf '\n'
-    done < "$PROXY_CONFIG_FILE"
-}
+    done
+)
 
 # 从 caddy adapt 的 JSON 里找出 reverse_proxy 路由，跳过脚本管理的域名
 PROXY_VIEW_JQ='
@@ -1569,15 +1586,9 @@ certificate_context_certificates() {
 }
 
 certificate_overview() {
-    local scope=${1:-full} domains
+    local scope=${1:-full}
     certificate_context_state || return 1
     case "$scope" in full|all) certificate_context_certificates || return 1 ;; esac
-    if [ "$scope" = logs ]; then
-        domains=$(certificate_available_domains) || return 1
-        printf '\n可查看日志的域名：\n'
-        if [ -n "$domains" ]; then printf '%s\n' "$domains"
-        else printf '  无可查看日志的域名。\n'; fi
-    fi
     printf '\n'
 }
 
@@ -1597,8 +1608,8 @@ certificate_select_domain() {
     else
         printf '当前没有可选域名，可输入已有站点的域名。\n'
     fi
-    printf '请选择域名编号或输入域名（0 取消）：\n'
-    IFS= read -r input || return 1
+    ui_read input '请选择域名编号或输入域名（0 取消）：' || return 1
+    input=$(proxy_trim "$input")
     [ "$input" != 0 ] && [ -n "$input" ] || { printf '操作已取消。\n'; return 1; }
     if [[ "$input" =~ ^[0-9]+$ ]] && [ "${#input}" -le 6 ]; then
         index=$((10#$input))
@@ -1712,7 +1723,7 @@ function certificate_menu() {
                 fi ;;
             9) ui_page '立即同步'; certificate_overview full && sync_certificates ;;
             10) ui_page '查看域名日志'
-                if certificate_overview logs && certificate_select_domain available; then
+                if certificate_overview state && certificate_select_domain available; then
                     certificate_show_logs "$CERT_SELECTED_DOMAIN"
                 fi ;;
             11) ui_page '证书技术详情'; certificate_technical_details ;;
@@ -1976,7 +1987,7 @@ logs_menu() {
              2) ui_page '证书同步文件日志'; log_file_view "$CERT_STATE_DIR/sync.log" ;;
              3) ui_page '证书同步任务日志'; log_journal_view easy-caddy-cert-sync ;;
              4) ui_page '按域名查看日志'
-                 if certificate_overview logs && certificate_select_domain available; then certificate_show_logs "$CERT_SELECTED_DOMAIN"; fi ;;
+                 if certificate_overview state && certificate_select_domain available; then certificate_show_logs "$CERT_SELECTED_DOMAIN"; fi ;;
              0) return 0 ;;
              *) ui_page '选项提示'; ui_warn '无效日志选项。' ;;
          esac
@@ -2835,18 +2846,31 @@ function certificate_after_proxy() {
     certificate_watch_domain "$domain"
 }
 
+# certificate_domain_lines <域名>：只留下含完整域名的行（前后不能是字母、数字、. 或 -）
+certificate_domain_lines() {
+    LC_ALL=C awk -v domain="${1,,}" '{
+        text=tolower($0); from=1
+        while ((at=index(substr(text,from),domain)) > 0) {
+            start=from+at-1; finish=start+length(domain)
+            before=start>1 ? substr(text,start-1,1) : ""; after=substr(text,finish,1)
+            if (before !~ /[a-z0-9.-]/ && after !~ /[a-z0-9.-]/) {print; next}
+            from=start+1
+        }
+    }'
+}
+
 function certificate_show_logs() {
     local domain=$1 output file_output='' journal_output=''
     validate_proxy_domain "$domain" >/dev/null || return 1
     domain=${domain,,}; domain=${domain%.}
     if [ -e "$CERT_STATE_DIR/sync.log" ] || [ -L "$CERT_STATE_DIR/sync.log" ]; then
         certificate_safe_file "$CERT_STATE_DIR/sync.log" || { certificate_error '同步日志不是安全普通文件。'; return 1; }
-        file_output=$(tail -n 200 -- "$CERT_STATE_DIR/sync.log" | grep -F -- "[$domain]" || :)
+        file_output=$(tail -n 200 -- "$CERT_STATE_DIR/sync.log" | awk -v tag="[$domain]" '$2 == tag')
     fi
     output=$(journalctl -u caddy -u easy-caddy-cert-sync --no-pager -n 200 2>&1) || {
         certificate_error "journal 读取失败：$output"; return 1;
     }
-    journal_output=$(printf '%s\n' "$output" | grep -F -- "$domain" || :)
+    journal_output=$(printf '%s\n' "$output" | certificate_domain_lines "$domain")
     printf '域名日志：%s\n' "$domain"
     [ -z "$file_output" ] || printf '%s\n' "$file_output"
     [ -z "$journal_output" ] || printf '%s\n' "$journal_output"
@@ -4212,6 +4236,56 @@ EOF
   ecaddy cert dir /root/cert && ecaddy cert copy mail.example.com
 EOF
         ;;
+    status)
+        cat <<'EOF'
+用法：ecaddy status
+查看 Caddy 是否在运行，以及最近几行日志。
+EOF
+        ;;
+    restart)
+        cat <<'EOF'
+用法：ecaddy restart
+重启 Caddy，所有站点会中断 1-2 秒。只是改了配置时用 ecaddy reload，不会中断。
+EOF
+        ;;
+    reload)
+        cat <<'EOF'
+用法：ecaddy reload
+重新加载 Caddyfile，站点不中断。配置有错时继续使用旧配置。
+EOF
+        ;;
+    check)
+        cat <<'EOF'
+用法：ecaddy check
+检查 Caddyfile 有没有写错，不会生效，也不会改动文件。
+EOF
+        ;;
+    caddyfile|config)
+        cat <<'EOF'
+用法：ecaddy caddyfile
+用编辑器修改 Caddyfile。保存后先检查，通过才生效；没通过时原配置不变。
+默认用 nano，没有则用 vi；想换编辑器：EDITOR=vim ecaddy caddyfile
+EOF
+        ;;
+    install)
+        cat <<'EOF'
+用法：ecaddy install
+从 Caddy 官方软件源安装 Caddy。已经安装时只显示版本。
+EOF
+        ;;
+    update)
+        cat <<'EOF'
+用法：ecaddy update [--check]
+更新这个脚本，不影响反代、证书和 Caddy 本身。更新前会备份旧脚本。
+  --check   只检查有没有新版本
+EOF
+        ;;
+    version)
+        cat <<'EOF'
+用法：ecaddy version
+显示脚本版本。
+EOF
+        ;;
     *)
         cat <<EOF
 ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
@@ -4260,6 +4334,32 @@ Caddy 服务：
 EOF
         ;;
     esac
+}
+
+# ecaddy_suggest <前缀> <输入> <候选…>：编辑距离不超过 2 时提示最接近的一个（并列取靠前的），只提示不执行
+ecaddy_suggest() {
+    local prefix=$1 input=$2 best='' limit=3 word i j cost value
+    local -a previous current
+    shift 2
+    [ "${#input}" -le 20 ] || return 0
+    [ "${#input}" -ge "$limit" ] || limit=${#input}
+    for word in "$@"; do
+        previous=()
+        for ((j = 0; j <= ${#word}; j++)); do previous[j]=$j; done
+        for ((i = 1; i <= ${#input}; i++)); do
+            current=("$i")
+            for ((j = 1; j <= ${#word}; j++)); do
+                cost=1; [ "${input:i-1:1}" != "${word:j-1:1}" ] || cost=0
+                value=$((previous[j-1] + cost))
+                [ $((previous[j] + 1)) -ge "$value" ] || value=$((previous[j] + 1))
+                [ $((current[j-1] + 1)) -ge "$value" ] || value=$((current[j-1] + 1))
+                current[j]=$value
+            done
+            previous=("${current[@]}")
+        done
+        if [ "${previous[${#word}]}" -lt "$limit" ]; then best=$word; limit=${previous[${#word}]}; fi
+    done
+    [ -z "$best" ] || printf '你是不是想用：ecaddy %s%s\n' "$prefix" "$best" >&2
 }
 
 # ecaddy_usage_error <命令> <说明>
@@ -4400,7 +4500,9 @@ ecaddy_cli() {
                     domain=$(ecaddy_domain_arg cert "${args[0]:-}") || return $?
                     certificate_show_logs "$domain" ;;
                 info) certificate_technical_details ;;
-                *) ecaddy_usage_error cert "未知的证书子命令：$sub"; return 2 ;;
+                *) ecaddy_usage_error cert "未知的证书子命令：$sub"
+                    ecaddy_suggest 'cert ' "$sub" ls add rm renew wait dir copy uncopy sync log info
+                    return 2 ;;
             esac ;;
         status) show_caddy_status ;;
         restart) ecaddy_need_caddy && restart_caddy ;;
@@ -4437,6 +4539,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
+            ecaddy_suggest '' "$command" add edit rm ls cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
