@@ -554,7 +554,14 @@ function apply_reverse_proxy() {
             old_line=$lineno
         fi
     done < "$work/original.registry"
-    if [ "$old_line" != 0 ]; then
+    caddy_site_span "$work/original.caddy" "$domain" check
+    rc=$?
+    if [ "$old_line" != 0 ] && [ "$rc" = 0 ]; then
+        # 只剩登记、站点已经不在：更新登记行，站点按新增写入
+        if ! registry_without_line "$work/original.registry" "$work/candidate.registry" "$old_line"; then
+            echo "错误：未能更新登记，配置未改动。"; sudo rm -rf "$work"; return 1
+        fi
+    elif [ "$old_line" != 0 ]; then
         # 旧站点里的续签设置要带到新站点
         if ! caddy_site_text "$work/original.caddy" "$domain" > "$work/site.txt"; then
             echo "错误：在 Caddyfile 里找不到 ${domain} 的站点块，未修改。"; sudo rm -rf "$work"; return 1
@@ -567,9 +574,6 @@ function apply_reverse_proxy() {
         fi
         replaced=1; adopted=1
         rc=0
-    else
-        caddy_site_span "$work/original.caddy" "$domain" check
-        rc=$?
     fi
     if [ "$rc" -eq 10 ]; then
         # 之前“单独申请证书”留下的占位站点：换成反代，并保留其中的续签设置。
@@ -712,6 +716,13 @@ function proxy_registry_upstream() {
     done < "$PROXY_CONFIG_FILE"
     return 1
 }
+
+# proxy_site_missing <域名>：Caddyfile 里确实没有这个站点；读不到或写法复杂无法判断时返回 1
+function proxy_site_missing() {
+    [ -f "$CADDYFILE" ] && caddy_site_span "$CADDYFILE" "$1" check 2>/dev/null
+}
+
+PROXY_SITE_ADD_AGAIN='Caddyfile 里没有这个站点，会按新后端重新加上。'
 
 # proxy_registry_domains：按登记顺序输出域名（只含有效行）
 function proxy_registry_domains() {
@@ -896,6 +907,7 @@ function proxy_wizard() {
     printf '\n'
     if [ "$mode" = replace ]; then
         # 只换后端：证书、复制登记都不动
+        ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
         ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
         apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace
         return $?
@@ -958,7 +970,9 @@ function proxy_edit_domain() {
     ui_group '新的后端地址'
     proxy_backend_hint any
     proxy_read_backend any || return 1
-    if [ "$PROXY_BACKEND" = "$current" ]; then
+    if proxy_site_missing "$domain"; then
+        ui_warn "$PROXY_SITE_ADD_AGAIN"
+    elif [ "$PROXY_BACKEND" = "$current" ]; then
         ui_sub '后端没有变化，无需修改。'; return 0
     fi
     proxy_show_plan "$domain" "$PROXY_BACKEND"
@@ -998,12 +1012,13 @@ function ui_status_paint() {
 # proxy_print_registry_table <yes|no>：编号与 proxy_pick_domain 一致
 #   yes 时探测后端：同时开始（最多 32 个一批），按登记顺序输出
 proxy_print_registry_table() (
-    local probe=$1 line upstream index work='' status
+    local probe=$1 line upstream label index work='' status cols width
     local -a lines=() pids=()
     [ -f "$PROXY_CONFIG_FILE" ] && [ ! -L "$PROXY_CONFIG_FILE" ] || return 0
     while IFS= read -r line || [ -n "$line" ]; do
         [[ "$line" == *' -> '* ]] && lines+=("$line")
     done < "$PROXY_CONFIG_FILE"
+    _ui_cols cols
     if [ "$probe" = yes ]; then
         work=$(mktemp -d) || return 1
         trap 'rm -rf -- "$work"' EXIT
@@ -1017,12 +1032,18 @@ proxy_print_registry_table() (
         fi
         upstream=${lines[index]#* -> }
         printf ' %3s  ' "$((index + 1))"; ui_paint '1;96' "https://${lines[index]%% -> *}"; printf '\n'
-        printf '       '; ui_paint 90 '→ '; printf '%s  ' "$upstream"
-        ui_paint 90 "$(proxy_upstream_label "$upstream")"
+        label=$(proxy_upstream_label "$upstream")
+        status=''
         if [ "$probe" = yes ]; then
             wait "${pids[index]}" 2>/dev/null
-            printf '  '; ui_status_paint "$(cat -- "$work/$index")"
+            status=$(cat -- "$work/$index")
         fi
+        printf '       '; ui_paint 90 '→ '; printf '%s' "$upstream"
+        # 终端里一行放不下时，说明和状态放到下一行
+        _ui_width "       → $upstream  $label${status:+  ● $status}" width
+        if [ -t 1 ] && [ "$width" -gt "$cols" ]; then printf '\n       '; else printf '  '; fi
+        ui_paint 90 "$label"
+        if [ -n "$status" ]; then printf '  '; ui_status_paint "$status"; fi
         printf '\n'
     done
 )
@@ -1251,7 +1272,7 @@ function remove_proxy_block() {
 #--------------------------------------------
 function delete_reverse_proxy() {
     local target=${1:-} confirm=${2:-ask} cert_mode=${3:-} upstream answer work line lineno=0 old_line=0
-    local wanted d span begin end rule rule_rc keep_note
+    local wanted d span begin end rule rule_rc keep_note missing=no
     if [ -z "$target" ]; then
         proxy_pick_domain '要删除哪一个' || return 1
         target=$PROXY_PICKED
@@ -1261,6 +1282,11 @@ function delete_reverse_proxy() {
     fi
     printf '\n'; ui_field '将删除：' "https://$target  →  $upstream"
     rule=$(certificate_automation_read "$target" 2>/dev/null); rule_rc=$?
+    if proxy_site_missing "$target"; then
+        missing=yes
+        ui_warn 'Caddyfile 里已经没有这个站点，只清掉登记。'
+        [ "$cert_mode" = delete ] || cert_mode=leave
+    fi
     if [ -z "$cert_mode" ]; then
         # 有续签记录的转为“仅证书”站点；没有的只删反代，不建占位站点
         if [ "$rule_rc" = 0 ]; then cert_mode=keep; else cert_mode=leave; fi
@@ -1297,7 +1323,12 @@ function delete_reverse_proxy() {
     if [ "$old_line" = 0 ]; then
         echo "错误：注册表里没有 $target，未改动。"; sudo rm -rf "$work"; return 1
     fi
-    if [ "$cert_mode" = keep ]; then
+    if [ "$missing" = yes ]; then
+        # 确认期间站点又被加了回来时不能只删登记
+        if ! caddy_site_span "$work/original.caddy" "$target" check; then
+            echo "错误：配置刚刚被改过，未改动，请重试。"; sudo rm -rf "$work"; return 1
+        fi
+    elif [ "$cert_mode" = keep ]; then
         # 把反代站点换成“仅证书”站点，续签标记段原样保留
         if ! caddy_site_text "$work/original.caddy" "$target" > "$work/site.txt" ||
             ! certificate_site_policy "$work/site.txt" "$target" > "$work/policy.txt" ||
@@ -1589,9 +1620,25 @@ ui_ok() {
     _ui_block 32 '  ' '✓ ' "${1:-}"
 }
 
-# ui_field <名称> <值> [名称 SGR] [值 SGR]
+# ui_field <名称> <值> [名称 SGR] [值 SGR]：终端里值太长时折行并对齐
 ui_field() {
-    printf '  '; ui_paint "${3:-90}" "${1:-}"; printf ' '; ui_say "${4:-}" "${2:-}"
+    local name=${1:-} value=${2:-} sgr=${4:-} cols indent width word line pad=''
+    local -a words
+    printf '  '; ui_paint "${3:-90}" "$name"
+    if [ ! -t 1 ]; then printf ' '; ui_say "$sgr" "$value"; return 0; fi
+    _ui_cols cols; _ui_width "  $name " indent
+    read -r -a words <<< "$value"
+    for word in "${words[@]}"; do
+        # 网址在名称后面放不下时，值整个换到下一行，不把网址拆开
+        _ui_width "$word" width
+        if [ $((indent + width)) -gt "$cols" ]; then printf '\n'; indent=4; pad='    '; break; fi
+    done
+    [ -n "$pad" ] || printf ' '
+    _ui_wrap "$value" "$((cols - indent))"
+    for line in "${UI_LINES[@]}"; do
+        printf '%s' "$pad"; ui_say "$sgr" "$line"
+        printf -v pad '%*s' "$indent" ''
+    done
 }
 
 # ui_read <变量名> <提示>：提示与输入在同一行；输入结束（EOF）返回 1
@@ -4690,6 +4737,7 @@ ecaddy_cli() {
                 printf '证书由 Caddy 自动申请；查看进度：ecaddy cert ls\n'
             else
                 proxy_registry_upstream "$domain" >/dev/null || { certificate_error "$domain 还没有反代，添加请用：ecaddy add"; return 1; }
+                ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
                 apply_reverse_proxy "$domain" "$backend" replace
             fi ;;
         rm|del|delete|remove)
