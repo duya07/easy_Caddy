@@ -485,6 +485,27 @@ function caddy_restore_transaction() {
 # Caddy 的报错会带出配置里的内容，密码哈希不能显示出来
 caddy_hide_hashes() { sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g'; }
 
+# caddy_check_config <Caddyfile>：检查有没有写错，不写任何文件；出错时输出原因
+#   caddy validate 会以 root 建好日志文件（Caddy 自己反而打不开）、生成内部 CA，
+#   所以先转成 JSON，去掉会写盘的部分再校验。
+#   返回 0 没有错，1 有错，2 只确认了写法（缺 jq，或配置离不开内部 CA）
+caddy_check_config() {
+    local json clean message pid
+    if ! json=$(caddy adapt --adapter caddyfile --config "$1" 2>/dev/null); then
+        message=$(caddy adapt --adapter caddyfile --config "$1" 2>&1 >/dev/null)
+        # 用到环境变量时，换成正在运行的服务的环境再试
+        pid=$(systemctl show caddy --property=MainPID --value 2>/dev/null)
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && json=$(caddy_adapt_service_environment "$pid" "$1" 2>/dev/null) || {
+            printf '%s\n' "$message"; return 1; }
+    fi
+    clean=$(jq -c 'del(.logging, .storage, .apps.pki, .apps.tls.automation, .apps.tls.encrypted_client_hello, .apps.tls.certificates.automate) |
+        if .apps.http.servers then .apps.http.servers[].automatic_https = {disable: true} else . end' <<< "$json" 2>/dev/null) || return 2
+    ! grep -Eq '"(acme_server|internal|pki_root|pki_intermediate)"' <<< "$clean" || return 2
+    message=$(caddy validate --config - <<< "$clean" 2>&1) && return 0
+    [[ "$message" != *'open -:'* ]] || return 2
+    printf '%s\n' "$message"; return 1
+}
+
 # The adapter resolves imports relative to its input file, not the shell cwd.
 # Keep a private validation copy beside live; never place candidate bytes in live.
 function caddy_validate_live_context() (
@@ -1888,7 +1909,8 @@ restore_plan() {
 
 # restore_put <来源> <目标>：在同一目录写好再改名，不会出现半个文件
 restore_put() {
-    if restore_is_dir "$1"; then cp -a -T -- "$1" "$2"; return; fi
+    # 退回时它在 trap 里运行，那里不带参数的 return 返回的是中断之前的状态
+    if restore_is_dir "$1"; then cp -a -T -- "$1" "$2"; return "$?"; fi
     RESTORE_TEMP=$(mktemp "${2%/*}/.easy-caddy-restore.XXXXXX") &&
         cp -a -T --remove-destination -- "$1" "$RESTORE_TEMP" && mv -fT -- "$RESTORE_TEMP" "$2" || return 1
     RESTORE_TEMP=''
@@ -1963,7 +1985,7 @@ restore_fail() {
 # restore_from <备份文件> [yes]
 restore_from() (
     umask 077
-    local source=$1 confirm=${2:-ask} answer backup count created mode message domain root rule missing=no running=no
+    local source=$1 confirm=${2:-ask} answer backup count created mode message code domain root rule missing=no running=no
     local RESTORE_WORK='' RESTORE_KEEP=no RESTORE_TEMP='' RESTORE_RELOADED=no RESTORE_LOCK_A RESTORE_LOCK_B
     local -a RESTORE_LOG=() RESTORE_PUT=() RESTORE_GONE=()
     local broken='这份备份不完整或被改过，没有恢复。'
@@ -2001,7 +2023,9 @@ restore_from() (
     trap '' PIPE
     trap 'restore_fail 130' INT; trap 'restore_fail 143' TERM; trap 'restore_fail 129' HUP
     restore_plan && restore_swap || restore_fail
-    if ! message=$(caddy validate --adapter caddyfile --config "$CADDYFILE" 2>&1); then
+    message=$(caddy_check_config "$CADDYFILE"); code=$?
+    if [ "$code" = 2 ]; then message=$(caddy validate --adapter caddyfile --config "$CADDYFILE" 2>&1); code=$?; fi
+    if [ "$code" != 0 ]; then
         printf '备份里的配置没有通过检查。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2
         restore_fail
     fi
@@ -2490,6 +2514,7 @@ show_menu() {
     ui_item 13 '检查 / 更新脚本' '不影响配置与证书'
     ui_item 14 '卸载 Caddy' '删除配置' '31'
     ui_item 15 '依赖卸载' '默认只卸本脚本装的'
+    ui_item 16 '体检' '只检查，不改动'
     ui_item 17 '备份与恢复'
     ui_item 18 '撤销上次改动'
     printf '\n'
@@ -5224,6 +5249,13 @@ EOF
 撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。
 EOF
         ;;
+    doctor)
+        cat <<'EOF'
+用法：ecaddy doctor
+检查 Caddy、反代、证书和后台任务有没有问题，并说明怎么处理。只检查，不改动任何东西。
+有问题时返回 1，没有问题返回 0。
+EOF
+        ;;
     backup)
         cat <<'EOF'
 用法：ecaddy backup [文件]
@@ -5323,6 +5355,7 @@ Caddy 服务：
   caddyfile                      用编辑器修改 Caddyfile（先校验再生效）
 
 安装与维护：
+  doctor                         体检：只检查，不改动，告诉你哪里有问题
   backup [文件]                  备份配置和设置（不含证书）
   restore <备份文件>             从备份恢复，失败时退回原样
   install                        安装 Caddy（官方 APT 源）
@@ -5491,6 +5524,9 @@ ecaddy_cli() {
             [ "$yes" = yes ] || ui_interactive || { ecaddy_usage_error undo '不在终端里运行时，需要加 -y。'; return 2; }
             ecaddy_need_caddy || return 1
             undo_last "$yes" ;;
+        doctor)
+            [ "${#args[@]}" = 0 ] || { ecaddy_usage_error doctor 'doctor 不需要参数。'; return 2; }
+            doctor ;;
         backup)
             [ "${#args[@]}" -le 1 ] || { ecaddy_usage_error backup '最多一个参数：[文件]。'; return 2; }
             backup_now "${args[0]:-}" ;;
@@ -5593,10 +5629,270 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info auth undo backup restore cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info auth undo doctor backup restore cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
+}
+
+#--------------------------------------------
+# 体检：只读，不写任何文件，也不启动、重启或修改什么。拿不准的一律说“没有检查”
+#--------------------------------------------
+doctor_good() { ui_ok "$1"; }
+doctor_bad() { DOCTOR_COUNT=$((DOCTOR_COUNT+1)); ui_warn "$1"; ui_sub "处理：$2"; }
+doctor_skip() { _ui_block 90 '  ' '— ' "没有检查：$1"; }
+
+# doctor_each <函数> <参数…>：每个参数跑一次，最多 32 个同时跑，按顺序各输出一行；不用临时文件
+doctor_each() {
+    local run=$1 item fd line
+    local -a batch fds
+    shift
+    while [ "$#" -gt 0 ]; do
+        batch=("${@:1:32}") fds=(); shift "${#batch[@]}"
+        for item in "${batch[@]}"; do exec {fd}< <("$run" "$item" 2>/dev/null); fds+=("$fd"); done
+        for fd in "${fds[@]}"; do
+            line=''; IFS= read -r line <&"$fd"; exec {fd}<&-
+            printf '%s\n' "$line"
+        done
+    done
+}
+
+# doctor_active <单元>：yes、no，查不了时为空
+doctor_active() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    case "$(timeout 5 systemctl is-active "$1" 2>/dev/null)" in
+        active|reloading) printf yes ;;
+        inactive|failed) printf no ;;
+    esac
+}
+
+# 有解析 yes，明确没有 no，查询超时或查不了为空。hosts 不受本机有没有 IPv6 地址影响
+doctor_probe_dns() {
+    [[ ! "$1" =~ ^[0-9.]+$ && "$1" != \[* ]] || { printf 'yes\n'; return; }
+    timeout 3 getent hosts "$1" >/dev/null
+    case "$?" in 0) printf 'yes\n' ;; 2) printf 'no\n' ;; esac
+}
+
+doctor_probe_backend() { proxy_backend_status "$1"; }
+
+# doctor_probe_cert <域名>：ok、none、soon <天>、off <天>，其它情况为空
+doctor_probe_cert() {
+    local domain=$1 cert times expires=0 starts=0 end begin left limit rule code
+    local -a choices=()
+    cert=$(certificate_select_pair "$DOCTOR_ROOT" "$domain"); code=$?
+    if [ "$code" = 0 ]; then
+        times=$(certificate_pair_valid "$cert" "${cert%.crt}.key" "$domain") || return
+        read -r expires starts <<< "$times"
+    elif [ "$code" = 2 ]; then
+        nul_records_read choices certificate_candidates "$DOCTOR_ROOT" "$domain" || return
+        [ "${#choices[@]}" -gt 0 ] || { printf 'none\n'; return; }
+        for cert in "${choices[@]}"; do
+            times=$(certificate_pair_valid "$cert" "${cert%.crt}.key" "$domain" 1) || continue
+            read -r end begin <<< "$times"
+            if [ "$end" -gt "$expires" ]; then expires=$end; starts=$begin; fi
+        done
+        # 没有一份能读，或者是还没生效
+        [ "$expires" -gt 0 ] && [ "$expires" -le "$(date +%s)" ] || return
+    else return; fi
+    left=$((expires - $(date +%s))); [ "$left" -ge 0 ] || left=0
+    # 有效期本来就短的证书，或者用户要求到期前几天才续，都不能按 7 天算
+    limit=$((7 * 86400)); [ $(((expires - starts) / 6)) -ge "$limit" ] || limit=$(((expires - starts) / 6))
+    rule=$(certificate_automation_read "$domain"); code=$?
+    [ "$code" = 0 ] || [ "$code" = 2 ] || return
+    if [[ "$rule" == on\ * ]]; then
+        rule=${rule#on }; rule=$((10#${rule%% *} * 43200))
+        [ "$rule" -ge "$limit" ] || limit=$rule
+    fi
+    if [ "$left" -gt "$limit" ]; then printf 'ok\n'
+    elif [[ "$rule" == off\ * ]]; then printf 'off %s\n' "$((left / 86400))"
+    else printf 'soon %s\n' "$((left / 86400))"; fi
+}
+
+# doctor_port <端口> <ss 输出>：caddy、free、busy <程序>、other
+doctor_port() {
+    awk -v port="$1" '
+        {
+            count=split($4, part, ":")
+            if (part[count] != port) next
+            seen=1; address=substr($4, 1, length($4) - length(port) - 1)
+            if (index($0, "\"caddy\",pid=")) caddy=1
+            else if ((address == "0.0.0.0" || address == "[::]" || address == "*") && match($0, /\(\("[^"]+"/))
+                name=substr($0, RSTART + 3, RLENGTH - 4)
+        }
+        END {print (caddy ? "caddy" : !seen ? "free" : name != "" ? "busy " name : "other")}' <<< "$2"
+}
+
+doctor_check_registry() {
+    local domain code unknown=0 clean=yes list=' ' twice=' '
+    if [ -L "$PROXY_CONFIG_FILE" ] || { [ -e "$PROXY_CONFIG_FILE" ] && [ ! -r "$PROXY_CONFIG_FILE" ]; }; then
+        doctor_skip "反代登记（读不了 $PROXY_CONFIG_FILE）"; return
+    fi
+    while IFS= read -r domain; do
+        domain=${domain,,}; domain=${domain%.}
+        if [[ "$list" == *" $domain "* ]]; then
+            [[ "$twice" == *" $domain "* ]] || doctor_bad "$domain 登记了两次" "手动编辑 $PROXY_CONFIG_FILE，只留一行"
+            twice+="$domain "; clean=no; continue
+        fi
+        list+="$domain "
+        DOCTOR_DOMAINS+=("$domain"); DOCTOR_UPSTREAMS+=("$(proxy_registry_upstream "$domain")")
+        [ -f "$CADDYFILE" ] || { unknown=$((unknown+1)); continue; }
+        caddy_site_span "$CADDYFILE" "$domain" check 2>/dev/null; code=$?
+        if [ "$code" = 0 ]; then
+            doctor_bad "$domain 在登记里，但 Caddyfile 里没有" "ecaddy rm $domain 清掉登记，或 ecaddy edit 重新加上"
+            clean=no; DOCTOR_ABSENT+="$domain "
+        elif [ "$code" != 10 ]; then unknown=$((unknown+1)); fi
+    done < <(proxy_registry_domains)
+    if [ "$unknown" -gt 0 ]; then doctor_skip "$unknown 个反代的登记和配置是否一致（Caddyfile 里的写法，脚本认不出来）"
+    elif [ "$clean" = yes ]; then doctor_good "反代登记和配置一致（${#DOCTOR_DOMAINS[@]} 个）"; fi
+}
+
+doctor_check_ports() {
+    local running=$1 sockets port state clean=yes hint
+    if ! command -v ss >/dev/null 2>&1 || ! sockets=$(timeout 5 ss -Hltnp 2>/dev/null); then
+        doctor_skip '80 和 443 端口（没有 ss 命令，或它用不了）'; return
+    fi
+    for port in 80 443; do
+        state=$(doctor_port "$port" "$sockets")
+        [ "$state" != caddy ] || continue
+        case "$running:$state" in
+            no:free) continue ;;
+            no:busy\ *)
+                state=${state#busy }; hint="停掉 $state，或让它换个端口"
+                [ "$state" != docker-proxy ] || hint='用 docker ps 找到占用端口的容器，停掉它或换个端口'
+                doctor_bad "$port 端口被 $state 占用，Caddy 收不到访问" "$hint" ;;
+            no:*) doctor_skip "$port 端口（只有某个地址被占用，或读不到程序名）" ;;
+            yes:*) doctor_skip "$port 端口（Caddy 在运行，但没有使用它）" ;;
+            *) doctor_skip "$port 端口（不确定 Caddy 有没有在运行）" ;;
+        esac
+        clean=no
+    done
+    [ "$clean" = no ] || doctor_good '80 和 443 端口没有被别的程序占用'
+}
+
+doctor_check_dns() {
+    local i clean=yes able=''
+    local -a results
+    mapfile -t results < <(doctor_each doctor_probe_dns "${DOCTOR_DOMAINS[@]}")
+    for i in "${!DOCTOR_DOMAINS[@]}"; do
+        [ "${results[i]}" != yes ] || continue
+        clean=no
+        # 换一个肯定存在的域名对照，分清是域名没解析还是这台机器查不了
+        [ -n "$able" ] || able=$(doctor_probe_dns acme-v02.api.letsencrypt.org)x
+        if [ "$able" != yesx ]; then doctor_skip '这台服务器现在查不了域名'; return; fi
+        if [ "${results[i]}" = no ]; then
+            doctor_bad "${DOCTOR_DOMAINS[i]} 没有解析记录" '到域名商添加 A 记录，指向这台服务器的公网 IP'
+        else doctor_skip "${DOCTOR_DOMAINS[i]} 的解析（查询超时）"; fi
+    done
+    [ "$clean" = no ] || doctor_good '域名都有解析记录'
+}
+
+doctor_check_backends() {
+    local i clean=yes
+    local -a results
+    mapfile -t results < <(doctor_each doctor_probe_backend "${DOCTOR_UPSTREAMS[@]}")
+    for i in "${!DOCTOR_DOMAINS[@]}"; do
+        case "${results[i]}" in
+            运行中|可达) ;;
+            未运行|不可达) clean=no; doctor_bad "${DOCTOR_DOMAINS[i]} 的后端没有响应：${DOCTOR_UPSTREAMS[i]}" '先确认这个服务在运行' ;;
+            *) clean=no; doctor_skip "${DOCTOR_DOMAINS[i]} 的后端" ;;
+        esac
+    done
+    [ "$clean" = no ] || doctor_good '后端都有响应'
+}
+
+doctor_check_certificates() {
+    local i domain clean=yes reason CERT_FAILURE_STATE='' CERT_FAILURE_LOG=''
+    local -a results domains=()
+    # 站点不在 Caddyfile 里，自然没有证书，前面已经报过
+    for domain in "${DOCTOR_DOMAINS[@]}"; do [[ "$DOCTOR_ABSENT" == *" $domain "* ]] || domains+=("$domain"); done
+    [ "${#domains[@]}" -gt 0 ] || return 0
+    [ -n "$DOCTOR_ROOT" ] || { doctor_skip '证书（读不到 Caddy 存放证书的位置）'; return; }
+    mapfile -t results < <(doctor_each doctor_probe_cert "${domains[@]}")
+    for i in "${!domains[@]}"; do
+        domain=${domains[i]}
+        [ "${results[i]}" != ok ] || continue
+        clean=no
+        case "${results[i]}" in
+            soon\ *) doctor_bad "$domain 的证书只剩 ${results[i]#* } 天，还没有续上" "ecaddy cert log $domain" ;;
+            off\ *) doctor_skip "$domain 的证书只剩 ${results[i]#* } 天（自动续签已关闭）" ;;
+            none)
+                [ -n "$CERT_FAILURE_STATE" ] || certificate_failure_load
+                if reason=$(certificate_failure_reason "$domain"); then
+                    reason=${reason#*$'\n'}
+                    doctor_bad "$domain 的证书没有签发：${reason%%$'\n'*}" "ecaddy info $domain"
+                else doctor_skip "$domain 的证书（还没有找到，日志里也没有失败记录）"; fi ;;
+            *) doctor_skip "$domain 的证书（文件读不出来）" ;;
+        esac
+    done
+    [ "$clean" = no ] || doctor_good '证书都正常'
+}
+
+doctor_check_copies() {
+    local domains domain first directory cert clean=yes state
+    domains=$(certificate_read_domains 2>/dev/null) || { doctor_skip '证书复制（读不到复制设置）'; return; }
+    [ -n "$domains" ] || return 0
+    first=${domains%%$'\n'*}
+    state=$(doctor_active easy-caddy-cert-sync.timer)
+    case "$state" in
+        yes) ;;
+        no) clean=no; doctor_bad '证书复制的后台任务没有运行' "ecaddy cert copy $first 重新开启" ;;
+        *) clean=no; doctor_skip '证书复制的后台任务（查不到它的状态）' ;;
+    esac
+    if [ -z "$DOCTOR_ROOT" ] || ! directory=$(certificate_read_directory 2>/dev/null); then
+        doctor_skip '证书有没有复制出去（读不到证书或复制目录）'; return
+    fi
+    while IFS= read -r domain; do
+        [ ! -s "$directory/$domain/fullchain.pem" ] || [ ! -s "$directory/$domain/privkey.pem" ] || continue
+        cert=$(certificate_select_pair "$DOCTOR_ROOT" "$domain" 2>/dev/null) || continue
+        # 后台每分钟复制一次，刚签发的再等等
+        [ "$state" != yes ] || [ $(($(date +%s) - $(stat -c %Y -- "$cert"))) -ge 180 ] || continue
+        clean=no; doctor_bad "$domain 的证书没有复制出去" "ecaddy cert sync $domain"
+    done <<< "$domains"
+    [ "$clean" = no ] || doctor_good '证书复制正常'
+}
+
+doctor_check_worker() {
+    local worker=$CERT_WORKER_INSTALL_DIR/easyCaddy.sh current
+    [ -f "$worker" ] && grep -Fxq '# EASY_CADDY_SCRIPT_ID=duya07/easy_Caddy' "$worker" 2>/dev/null || return 0
+    current=$(script_version_from_file "$worker" 2>/dev/null) || return 0
+    [ "$(script_version_compare "$current" "$SCRIPT_VERSION" 2>/dev/null)" = -1 ] || return 0
+    doctor_bad '后台证书任务还是旧版本' '重新运行一次 ecaddy'
+}
+
+# 有问题返回 1，否则 0
+doctor() {
+    local running code DOCTOR_COUNT=0 DOCTOR_ROOT='' DOCTOR_ABSENT=' '
+    local -a DOCTOR_DOMAINS=() DOCTOR_UPSTREAMS=()
+    if ! check_caddy_installed; then doctor_bad '没有安装 Caddy' 'ecaddy install'
+    else
+        doctor_good "Caddy 已安装（$(caddy version 2>/dev/null | awk 'NR == 1 {print $1}')）"
+        running=$(doctor_active caddy)
+        # 服务没开，但有人手动运行着 Caddy
+        if [ "$running" = no ] && pgrep -x caddy >/dev/null 2>&1; then running=''; fi
+        case "$running" in
+            yes) doctor_good 'Caddy 正在运行' ;;
+            no) doctor_bad 'Caddy 没有运行' 'ecaddy restart' ;;
+            *) doctor_skip 'Caddy 有没有在运行（查不到系统服务的状态）' ;;
+        esac
+        caddy_check_config "$CADDYFILE" >/dev/null; code=$?
+        if [ "$code" != 1 ]; then doctor_good 'Caddyfile 没有写错'
+        elif grep -rqsF '{$' "$CADDY_CONFIG_DIR"; then doctor_skip 'Caddyfile（里面用到了环境变量，这里读不到它们的值）'
+        else doctor_bad 'Caddyfile 有错误，改动不会生效' 'ecaddy check 查看哪里错了'; fi
+        doctor_check_registry
+        doctor_check_ports "${running:-unknown}"
+        DOCTOR_ROOT=$(certificate_storage_root 2>/dev/null) || DOCTOR_ROOT=''
+        if [ "${#DOCTOR_DOMAINS[@]}" -gt 0 ]; then
+            doctor_check_dns
+            doctor_check_backends
+            doctor_check_certificates
+        fi
+        doctor_check_copies
+        doctor_check_worker
+    fi
+    doctor_skip '外网能不能连进来（云厂商安全组、域名指向哪里），这台服务器自己判断不了。'
+    printf '\n'
+    if [ "$DOCTOR_COUNT" = 0 ]; then _ui_block '' '  ' '' '没有发现问题。'
+    else _ui_block '' '  ' '' "发现 $DOCTOR_COUNT 个问题。"; return 1; fi
 }
 
 # Source callers load functions without reading stdin or entering any menu.
@@ -5624,8 +5920,8 @@ if [ "$#" -gt 0 ]; then
             sync_certificates || maintenance_result=1
             exit "$maintenance_result" ;;
         -*) certificate_error "未知参数：$1"; printf '运行 ecaddy -h 查看用法。\n' >&2; exit 2 ;;
-        *) ecaddy_ensure_installed
-            certificate_worker_refresh
+        # 体检不能写文件；先更新后台脚本也会让它看不到旧版本
+        *) [ "$1" = doctor ] || { ecaddy_ensure_installed; certificate_worker_refresh; }
             ui_measure
             ecaddy_cli "$@"; exit $? ;;
     esac
@@ -5660,6 +5956,7 @@ while true; do
             if [ "$update_result" = 10 ]; then exit 0; fi ;;
         14) ui_page '卸载 Caddy'; remove_caddy ;;
         15) ui_page '依赖卸载'; dependency_uninstall_menu ;;
+        16) ui_page '体检'; doctor ;;
         17) backup_menu || break; continue ;;
         18) ui_page '撤销上次改动'; undo_last ;;
         0|q|Q) printf '退出脚本。\n'; exit 0 ;;

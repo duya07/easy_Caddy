@@ -21,8 +21,8 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
-from ux_batch1 import (Fixture, Suite, add_site, backups, check, columns, installed_state, menu, order,  # noqa: E402,F401
-                       rule, state_110)
+from ux_batch1 import (Fixture, Suite, add_site, backups, challenge, check, columns, install_worker,  # noqa: E402,F401
+                       installed_state, journal, menu, order, rule, state_110, versioned)
 
 
 # I1: the registry and the Caddyfile can disagree, for example after a manual purge and reinstall.
@@ -948,7 +948,7 @@ def restore_interrupted(c):
     # Ctrl-C reaches the whole process group, here while everything is swapped and being checked.
     real = os.path.realpath(c.root / 'bin/caddy')
     (c.root / 'bin/caddy').unlink()
-    c.tool('caddy', 'case "$*" in validate*"$CADDYFILE") : > "$UX_ROOT/paused"; sleep 30;; esac\nexec ' + real + ' "$@"')
+    c.tool('caddy', 'case "$*" in adapt*"$CADDYFILE") : > "$UX_ROOT/paused"; sleep 30;; esac\nexec ' + real + ' "$@"')
     run = subprocess.Popen(['/bin/bash', str(c.suite.script), 'restore', str(output), '-y'], env=c.env, start_new_session=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     deadline = time.monotonic() + 30
@@ -1095,6 +1095,344 @@ def uninstall_then_restore(c):
           'systemctl enable --now easy-caddy-cert-sync.timer' in order(c), 'background job')
 
 
+def restore_leaves_no_root_logs(c):
+    # Running "caddy validate" as root would create the log file for root, and Caddy could then not open it.
+    log = c.root / 'site.log'
+    installed_state(c)
+    c.config.write_text(c.config.read_text() + 'alpha.test {\n    log {\n        output file ' + str(log) + '\n    }\n    respond "x"\n}\n')
+    output = c.root / 'home/old.tar.gz'
+    check(c.cli('backup', output).returncode == 0, 'backup')
+    p = restore(c, output)
+    check(p.returncode == 0 and not log.exists(), p, log.exists())
+
+
+# F: the health check. A wrong alarm is worse than an admitted gap, and nothing may be written.
+LAST = '  — 没有检查：外网能不能连进来（云厂商安全组、域名指向哪里），这台服务器自己判断不了。\n\n  '
+FINE = LAST + '没有发现问题。\n'
+WRITERS = ['mv', 'cp', 'rm', 'rmdir', 'mkdir', 'mktemp', 'touch', 'tee', 'ln', 'install', 'chmod', 'chown', 'dd', 'truncate', 'flock', 'sudo']
+
+
+def healthy(c):
+    """One proxied site where everything is right. Returns the listening backend; keep it referenced."""
+    backend = socket.socket()
+    backend.bind(('127.0.0.1', 0))
+    backend.listen(64)
+    port = backend.getsockname()[1]
+    c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/order.trace"\ncase "$1" in show) case "$*" in *MainPID*) echo 0;; *User*) echo root;; esac; exit 0;;\n'
+           ' is-active) x=$(cat "$UX_ROOT/unit-${@: -1}" 2>/dev/null || echo active); echo "$x"; [ "$x" = active ]; exit;; esac\nexit 0')
+    c.tool('getent', 'x=$(cat "$UX_ROOT/dns-$2" 2>/dev/null || echo 0)\n[ "$x" != slow ] || sleep 9\nexit "$x"')
+    c.tool('pgrep', 'exit 1')
+    c.tool('ss', 'cat "$UX_ROOT/sockets"')
+    sockets(c, ('*:80', 'caddy'), ('*:443', 'caddy'))
+    for name in WRITERS:
+        if name != 'sudo':
+            c.tool(name, 'printf "%s\\n" "' + name + ' $*" >> "$UX_ROOT/written.trace"\nexec /usr/bin/' + name + ' "$@"')
+    c.config.write_text(c.config.read_text() + 'alpha.test {\n' + proxy(f'http://127.0.0.1:{port}') + '}\n')
+    c.registry.write_text(f'alpha.test -> http://127.0.0.1:{port}\n')
+    c.certificate('alpha.test')
+    (c.root / 'journal').write_text('')
+    return backend
+
+
+def sockets(c, *entries):
+    (c.root / 'sockets').write_text(''.join(
+        f'LISTEN 0 4096 {address} *:* ' + (f'users:(("{name}",pid=7,fd=3),("{name}",pid=8,fd=3))' if name else '') + '\n' for address, name in entries))
+
+
+def doctor(c, code, *lines, absent=()):
+    """Run it, prove that nothing was written, and check for the given lines."""
+    def snapshot():
+        return {str(x): (x.lstat().st_mode, x.lstat().st_mtime_ns, x.lstat().st_size) for x in sorted(c.root.rglob('*'))
+                if not x.name.startswith('step-') and x.name != 'order.trace'}
+    trace = c.root / 'order.trace'
+    trace.write_text('')
+    (c.root / 'written.trace').unlink(missing_ok=True)
+    before = snapshot()
+    p = c.cli('doctor')
+    after = snapshot()
+    check(before == after, 'something was written', diff(before, after))
+    check(not (c.root / 'written.trace').exists(), 'write command')
+    check(all(x.split()[0] in ('is-active', 'show') for x in trace.read_text().splitlines()), trace.read_text())
+    check(p.returncode == code and not p.stderr, p)
+    for line in lines:
+        check('  ' + line + '\n' in p.stdout, line, p.stdout)
+    for line in absent:
+        check(line not in p.stdout, 'must not appear', line, p.stdout)
+    count = p.stdout.count('  ! ')
+    check(p.stdout.endswith(LAST + (f'发现 {count} 个问题。\n' if count else '没有发现问题。\n')) and (code == 1) == (count > 0), p.stdout)
+    check(p.stdout.count('  处理：') == count, 'every problem says what to do', p.stdout)
+    return p.stdout
+
+
+def doctor_healthy(c):
+    keep = healthy(c)
+    version = subprocess.run([str(c.suite.caddy), 'version'], capture_output=True, text=True, check=True).stdout.split()[0]
+    lines = [f'✓ Caddy 已安装（{version}）', '✓ Caddy 正在运行', '✓ Caddyfile 没有写错', '✓ 反代登记和配置一致（1 个）', '✓ 80 和 443 端口没有被别的程序占用',
+             '✓ 域名都有解析记录', '✓ 后端都有响应', '✓ 证书都正常']
+    out = doctor(c, 0, *lines)
+    check(out == ''.join('  ' + x + '\n' for x in lines) + FINE, out)
+    # Nothing registered: nothing to say about sites.
+    c.registry.unlink()
+    doctor(c, 0, '✓ 反代登记和配置一致（0 个）', absent=['域名都有', '后端', '证书'])
+    check(c.cli('doctor', 'x').returncode == 2, 'no arguments')
+    p = menu(c, '16\n0\n')
+    check('✓ Caddy 正在运行' in p.stdout and '16  体检                只检查，不改动' in p.stdout, p)
+    code, out = c.terminal(['/bin/bash', c.suite.script, 'doctor'], size=(40, 44))
+    check(code == 0 and max(columns(x) for x in out.split('\n')) <= 44, out)
+    keep.close()
+
+
+def doctor_service_and_config(c):
+    keep = healthy(c)
+    unit = c.root / 'unit-caddy'
+    for state in ['inactive', 'failed']:
+        unit.write_text(state)
+        doctor(c, 1, '! Caddy 没有运行', '处理：ecaddy restart')
+    c.tool('pgrep', 'exit 0')
+    doctor(c, 0, '— 没有检查：Caddy 有没有在运行（查不到系统服务的状态）', absent=['Caddy 没有运行'])
+    c.tool('pgrep', 'exit 1')
+    for state in ['unknown', '', 'activating']:
+        unit.write_text(state)
+        doctor(c, 0, '— 没有检查：Caddy 有没有在运行（查不到系统服务的状态）', absent=['Caddy 没有运行'])
+    unit.unlink()
+    good = c.config.read_text()
+    for wrong in ['other.test {\n    no_such_directive\n}\n', 'other.test {\n    tls /none.crt /none.key\n    respond "x"\n}\n']:
+        c.config.write_text(good + wrong)
+        doctor(c, 1, '! Caddyfile 有错误，改动不会生效', '处理：ecaddy check 查看哪里错了')
+    c.config.write_text(good + '{$SITE_FROM_SERVICE} {\n    respond "x"\n}\n')
+    doctor(c, 0, '— 没有检查：Caddyfile（里面用到了环境变量，这里读不到它们的值）', absent=['Caddyfile 有错误'])
+    # Validating these as root would create a log file or an internal CA.
+    c.config.write_text(good + 'localhost {\n    tls internal\n    log {\n        output file ' + str(c.root / 'made.log') + '\n    }\n    respond "x"\n}\n'
+                        'ca.test {\n    acme_server\n}\n')
+    doctor(c, 0, '✓ Caddyfile 没有写错')
+    c.config.write_text(good)
+    (c.root / 'bin/caddy').unlink()
+    out = doctor(c, 1, '! 没有安装 Caddy', '处理：ecaddy install')
+    check(out.count('\n') == 5, out)
+    keep.close()
+
+
+def doctor_registry(c):
+    keep = healthy(c)
+    config, registry = c.config.read_text(), c.registry.read_text()
+    c.registry.write_text(registry + 'gone.test -> http://127.0.0.1:1\n')
+    (c.root / 'dns-gone.test').write_text('0')
+    doctor(c, 1, '! gone.test 在登记里，但 Caddyfile 里没有', '处理：ecaddy rm gone.test 清掉登记，或 ecaddy edit 重新加上', '✓ 证书都正常', absent=['反代登记和配置一致'])
+    c.registry.write_text(registry + registry.replace('alpha', 'ALPHA') + registry)
+    out = doctor(c, 1, '! alpha.test 登记了两次', '处理：手动编辑 ' + str(c.registry) + '，只留一行', absent=['反代登记和配置一致'])
+    check(out.count('登记了两次') == 1, out)
+    c.registry.write_text(registry)
+    c.config.write_text(config.replace('alpha.test {', 'alpha.test, www.alpha.test {'))
+    doctor(c, 0, '— 没有检查：1 个反代的登记和配置是否一致（Caddyfile 里的写法，脚本认不出来）', absent=['反代登记和配置一致（'])
+    c.config.write_text(config)
+    c.registry.unlink()
+    c.registry.symlink_to(c.config)
+    doctor(c, 0, '— 没有检查：反代登记（读不了 ' + str(c.registry) + '）')
+    keep.close()
+
+
+def doctor_ports(c):
+    keep = healthy(c)
+    unit = c.root / 'unit-caddy'
+    fine, unused = '✓ 80 和 443 端口没有被别的程序占用', '— 没有检查：{} 端口（Caddy 在运行，但没有使用它）'
+    unclear = '— 没有检查：{} 端口（只有某个地址被占用，或读不到程序名）'
+    sockets(c, ('*:8443', 'caddy'), ('0.0.0.0:80', 'nginx'))
+    doctor(c, 0, unused.format(80), unused.format(443), absent=['占用，', fine])
+    unit.write_text('inactive')
+    sockets(c, ('127.0.0.1:8080', 'nginx'), ('*:4430', 'x'))
+    doctor(c, 1, fine)
+    for address in ['0.0.0.0', '[::]', '*']:
+        sockets(c, (address + ':80', 'nginx'), (address + ':443', 'docker-proxy'))
+        doctor(c, 1, '! 80 端口被 nginx 占用，Caddy 收不到访问', '处理：停掉 nginx，或让它换个端口',
+               '! 443 端口被 docker-proxy 占用，Caddy 收不到访问', '处理：用 docker ps 找到占用端口的容器，停掉它或换个端口', absent=[fine])
+    sockets(c, ('192.0.2.10:80', 'nginx'), ('0.0.0.0:443', ''))
+    doctor(c, 1, unclear.format(80), unclear.format(443), absent=['占用，Caddy'])
+    unit.write_text('unknown')
+    sockets(c, ('0.0.0.0:80', 'nginx'), ('*:443', 'caddy'))
+    doctor(c, 0, '— 没有检查：80 端口（不确定 Caddy 有没有在运行）', absent=['占用，Caddy', '443'])
+    unit.unlink()
+    c.tool('ss', 'exit 1')
+    doctor(c, 0, '— 没有检查：80 和 443 端口（没有 ss 命令，或它用不了）')
+    keep.close()
+
+
+def doctor_dns(c):
+    keep = healthy(c)
+    own, other = c.root / 'dns-alpha.test', c.root / 'dns-acme-v02.api.letsencrypt.org'
+    broken = '— 没有检查：这台服务器现在查不了域名'
+    own.write_text('2')
+    doctor(c, 1, '! alpha.test 没有解析记录', '处理：到域名商添加 A 记录，指向这台服务器的公网 IP', absent=['域名都有'])
+    for state in ['2', 'slow', '1']:
+        other.write_text(state)
+        doctor(c, 0, broken, absent=['没有解析记录', '域名都有'])
+    other.unlink()
+    # Slow names are looked up side by side and never stall the whole check.
+    names = [f'n{x}.test' for x in range(20)]
+    c.registry.write_text(c.registry.read_text() + ''.join(f'{x} -> http://127.0.0.1:1\n' for x in names))
+    c.config.write_text(c.config.read_text() + ''.join(x + ' {\n    reverse_proxy http://127.0.0.1:1\n}\n' for x in names))
+    for name in names:
+        (c.root / ('dns-' + name)).write_text('slow')
+    own.unlink()
+    start = time.monotonic()
+    doctor(c, 1, '— 没有检查：n0.test 的解析（查询超时）', '— 没有检查：n19.test 的解析（查询超时）', absent=['没有解析记录'])
+    check(time.monotonic() - start < 25, time.monotonic() - start)
+    # An address needs no lookup.
+    c.registry.write_text('192.0.2.10 -> http://127.0.0.1:1\n')
+    (c.root / 'dns-192.0.2.10').write_text('2')
+    doctor(c, 1, '✓ 域名都有解析记录')
+    keep.close()
+
+
+def doctor_backends(c):
+    keep = healthy(c)
+    port = keep.getsockname()[1]
+    keep.close()
+    doctor(c, 1, f'! alpha.test 的后端没有响应：http://127.0.0.1:{port}', '处理：先确认这个服务在运行', absent=['后端都有'])
+    # Any HTTP answer counts, and the list says the same.
+    (c.root / 'bin/curl').unlink()
+
+    class Answer(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(self.server.code)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(('127.0.0.2', 0), Answer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    upstream = f'http://127.0.0.2:{server.server_port}'
+    c.registry.write_text('alpha.test -> ' + upstream + '\n')
+    for server.code in [200, 401, 404, 500]:
+        doctor(c, 0, '✓ 后端都有响应')
+        check('● 可达' in c.cli('ls').stdout, 'list', server.code)
+    server.shutdown()
+    server.server_close()
+    doctor(c, 1, '! alpha.test 的后端没有响应：' + upstream)
+    check('○ 不可达' in c.cli('ls').stdout, 'list')
+
+
+def replace_certificate(c, start, end, domain='alpha.test'):
+    """A certificate valid from start to end, in seconds relative to now."""
+    leaf = c.certificate(domain)
+    stamp = lambda x: time.strftime('%Y%m%d%H%M%SZ', time.gmtime(time.time() + x))
+    ca = c.root / 'ca'
+    ca.mkdir(exist_ok=True)
+    (ca / 'index').write_text('')
+    (ca / 'conf').write_text(f'[ca]\ndefault_ca=d\n[d]\ndatabase={ca}/index\nnew_certs_dir={ca}\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n'
+                             f'x509_extensions=e\nunique_subject=no\n[p]\ncommonName=supplied\n[e]\nsubjectAltName=DNS:{domain}\n')
+    subprocess.run(['openssl', 'req', '-new', '-key', str(leaf.with_suffix('.key')), '-subj', '/CN=' + domain, '-out', str(ca / 'csr')], check=True, capture_output=True)
+    subprocess.run(['openssl', 'ca', '-batch', '-selfsign', '-notext', '-config', str(ca / 'conf'), '-keyfile', str(leaf.with_suffix('.key')),
+                    '-in', str(ca / 'csr'), '-out', str(leaf), '-startdate', stamp(start), '-enddate', stamp(end)], check=True, capture_output=True)
+    return leaf
+
+
+def doctor_certificates(c):
+    keep = healthy(c)
+    day, fine, late = 86400, '✓ 证书都正常', '! alpha.test 的证书只剩 {} 天，还没有续上'
+    for start, end, days in [(-85 * day, 5 * day + 3600, 5), (-91 * day, -day, 0)]:
+        replace_certificate(c, start, end)
+        doctor(c, 1, late.format(days), '处理：ecaddy cert log alpha.test', absent=[fine])
+    replace_certificate(c, -82 * day, 8 * day)
+    doctor(c, 0, fine)
+    # Short-lived certificates and a late renewal wish are not late.
+    replace_certificate(c, -3600, 6 * 3600)
+    doctor(c, 0, fine)
+    replace_certificate(c, -7 * 3600, 3600)
+    doctor(c, 1, late.format(0))
+    replace_certificate(c, -86 * day, 4 * day)
+    rule(c, 'on 3 active')
+    doctor(c, 0, fine)
+    rule(c, 'on 30 active')
+    doctor(c, 1, late.format(3))
+    rule(c, 'off 0 waiting')
+    doctor(c, 0, '— 没有检查：alpha.test 的证书只剩 3 天（自动续签已关闭）', absent=[fine])
+    (c.state / 'automation/alpha.test').unlink()
+    leaf = replace_certificate(c, day, 90 * day)
+    doctor(c, 0, '— 没有检查：alpha.test 的证书（文件读不出来）', absent=[fine])
+    leaf.write_text('damaged')
+    doctor(c, 0, '— 没有检查：alpha.test 的证书（文件读不出来）', absent=[fine])
+    subprocess.run(['rm', '-r', '--', str(leaf.parent)], check=True)
+    journal(c, challenge('dns', 'DNS problem: NXDOMAIN looking up A for alpha.test'))
+    doctor(c, 1, '! alpha.test 的证书没有签发：域名还没有解析', '处理：ecaddy info alpha.test', absent=[fine])
+    (c.root / 'journal').write_text('')
+    doctor(c, 0, '— 没有检查：alpha.test 的证书（还没有找到，日志里也没有失败记录）', absent=[fine])
+    c.tool('journalctl', 'exit 1')
+    doctor(c, 0, '— 没有检查：alpha.test 的证书（还没有找到，日志里也没有失败记录）', absent=[fine])
+    c.env['CERT_STORAGE_DIR_OVERRIDE'] = 'not/absolute'
+    doctor(c, 0, '— 没有检查：证书（读不到 Caddy 存放证书的位置）', absent=[fine])
+    keep.close()
+
+
+def doctor_copies(c):
+    keep = healthy(c)
+    export = c.root / 'export'
+    (c.state / 'export-directory').write_text(str(export) + '\n')
+    (c.state / 'export-domains').write_text('alpha.test\n')
+    leaf = c.root / 'storage/certificates/fixture/alpha.test/alpha.test.crt'
+    missing = '! alpha.test 的证书没有复制出去'
+    doctor(c, 0, '✓ 证书复制正常')  # issued seconds ago; the job runs once a minute
+    os.utime(leaf, (time.time() - 600, time.time() - 600))
+    doctor(c, 1, missing, '处理：ecaddy cert sync alpha.test', absent=['证书复制正常'])
+    (export / 'alpha.test').mkdir(parents=True)
+    for name in ['fullchain.pem', 'privkey.pem']:
+        doctor(c, 1, missing)
+        (export / 'alpha.test' / name).write_text('x')
+    doctor(c, 0, '✓ 证书复制正常')
+    unit = c.root / 'unit-easy-caddy-cert-sync.timer'
+    unit.write_text('inactive')
+    doctor(c, 1, '! 证书复制的后台任务没有运行', '处理：ecaddy cert copy alpha.test 重新开启', absent=['证书复制正常'])
+    unit.write_text('unknown')
+    doctor(c, 0, '— 没有检查：证书复制的后台任务（查不到它的状态）', absent=['没有运行', '证书复制正常'])
+    unit.unlink()
+    (c.state / 'export-directory').unlink()
+    doctor(c, 0, '— 没有检查：证书有没有复制出去（读不到证书或复制目录）', absent=['证书复制正常'])
+    (c.state / 'export-domains').write_text('BAD NAME\n')
+    doctor(c, 0, '— 没有检查：证书复制（读不到复制设置）', absent=['证书复制正常'])
+    # A site still waiting for its certificate has nothing to copy yet.
+    (c.state / 'export-domains').write_text('wait.test\n')
+    (c.state / 'export-directory').write_text(str(export) + '\n')
+    doctor(c, 0, '✓ 证书复制正常')
+    keep.close()
+
+
+def doctor_worker(c):
+    keep = healthy(c)
+    text = '! 后台证书任务还是旧版本'
+    worker = install_worker(c, versioned(c, '0.9.0'))
+    c.env['ECADDY_BIN'] = str(c.root / 'installed-ecaddy')
+    old = worker.read_bytes()
+    # Asking must neither install the command nor quietly bring the job up to date first.
+    doctor(c, 1, text, '处理：重新运行一次 ecaddy')
+    check(worker.read_bytes() == old and not (c.root / 'installed-ecaddy').exists(), 'written')
+    check(c.cli('version').returncode == 0 and worker.read_bytes() != old, 'the advice must work')
+    doctor(c, 0, absent=[text])
+    for data in [versioned(c, '99.0.0'), b'something else']:
+        install_worker(c, data)
+        doctor(c, 0, absent=[text])
+    keep.close()
+
+
+def help_and_status(c):
+    """Every new command: literal help, no change, listed in the overview, suggested when mistyped."""
+    before = exact(c)
+    for command, lines in {
+            'auth': ['用法：ecaddy auth <你的域名> [--user <用户名>] [--off]', '  ecaddy auth app.example.com --user me < 密码文件'],
+            'undo': ['用法：ecaddy undo [-y]', '撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。'],
+            'doctor': ['用法：ecaddy doctor'],
+            'backup': ['用法：ecaddy backup [文件]', '备份 Caddy 配置、反代登记、续签和复制设置。不含证书，恢复后 Caddy 会按需重新申请。'],
+            'restore': ['用法：ecaddy restore <备份文件> [-y]', '用备份替换现在的配置。恢复前会自动再备份一次，失败时退回原样。']}.items():
+        for args in [(command, '-h'), ('help', command), (command, '--help')]:
+            p = c.cli(*args)
+            check(p.returncode == 0 and not p.stderr and all(x in p.stdout.split('\n') for x in lines), args, p)
+        check(re.search(r'\n  ' + command + r' ', c.cli('-h').stdout), 'overview', command)
+        p = c.cli(command[:-1])
+        check(p.returncode == 2 and '你是不是想用：ecaddy ' + command + '\n' in p.stderr, p)
+    for args in [('restore',), ('restore', 'a', 'b', '-y'), ('restore', 'a'), ('backup', 'a', 'b'), ('doctor', 'x'), ('undo', 'x', '-y'), ('undo',), ('auth',)]:
+        p = c.cli(*args)
+        check(p.returncode == 2 and p.stderr.startswith('错误：') and not p.stdout, args, p)
+    check(exact(c) == before and not list((c.root / 'home').iterdir()), 'changed')
+
+
 CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('i1-edit-adds-missing-site-again', edit_missing_site),
          ('i1-complex-site-still-refused', complex_site_refused),
@@ -1130,7 +1468,18 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('g-restore-says-where-originals-are', restore_rollback_fails),
          ('g-restore-locks', restore_locks),
          ('g-restore-prompts-and-services', restore_prompts),
-         ('g-uninstall-then-restore', uninstall_then_restore)]
+         ('g-uninstall-then-restore', uninstall_then_restore),
+         ('g-restore-creates-no-root-logs', restore_leaves_no_root_logs),
+         ('f-healthy-server', doctor_healthy),
+         ('f-service-and-config', doctor_service_and_config),
+         ('f-registry', doctor_registry),
+         ('f-ports', doctor_ports),
+         ('f-dns', doctor_dns),
+         ('f-backends', doctor_backends),
+         ('f-certificates', doctor_certificates),
+         ('f-copies', doctor_copies),
+         ('f-background-version', doctor_worker),
+         ('help-and-exit-status', help_and_status)]
 
 
 def main():
