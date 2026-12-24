@@ -977,7 +977,8 @@ REFUSED = [('alpha.test, www.alpha.test', ONE, 'many'), ('alpha.test www.alpha.t
            ('alpha.test', '    reverse_proxy 3000\n', 'odd'), ('alpha.test', '    reverse_proxy h2c://localhost:3000\n', 'odd'), ('alpha.test', '    reverse_proxy {env.APP}\n', 'odd'), ('alpha.test', '    reverse_proxy unix//run/app.sock\n', 'odd'),
            ('alpha.test', '    reverse_proxy localhost:3000 # mine\n', 'odd'), ('alpha.test', '    reverse_proxy "localhost:3000"\n', 'odd'), ('alpha.test', '    reverse_proxy \\\n        localhost:3000\n', 'odd'),
            ('alpha.test', '    "reverse_proxy" localhost:3000\n', 'odd'), ('alpha.test', ONE + '    "reverse_proxy" localhost:3001\n', 'several'), ('http://alpha.test', ONE, 'odd'), ('{$SITE:alpha.test}', ONE, 'odd'),
-           ('alpha.test', ONE + '    respond <<X\n        hi\n        X\n', 'odd')]
+           ('alpha.test', ONE + '    respond <<X\n        hi\n        X\n', 'odd'),
+           *[('alpha.test', f'    reverse_proxy {x}\n', 'odd') for x in ['localhost:3000-3005', ':3000-3005', 'localhost:3000/x', 'http://localhost:3000/x', 'localhost:99999', 'localhost']]]
 
 
 def adopt_refused(c):
@@ -995,6 +996,18 @@ def adopt_refused(c):
             check(p.returncode == 1 and '  ! ' + refused + '\n' in p.stdout and '✓' not in p.stdout, name, body, p)
             unchanged(c, before, body)
     check({x[2] for x in REFUSED} == set(REASONS), 'every reason')
+    # Whatever the reason: when Caddy would do something else afterwards, nothing is written.
+    handwritten(c, ONE)
+    before = exact(c)
+    same = c.root / 'home/same.caddy'
+    same.write_text(c.config.read_text().replace('localhost:3000', 'http://localhost:3000'))
+    other = c.root / 'home/other.caddy'
+    other.write_text(c.config.read_text().replace('localhost:3000', '127.0.0.1:3000'))
+    p = c.call(f'for x in {shlex.quote(str(same))} {shlex.quote(str(other))}; do caddy_same_config "$CADDYFILE" "$x"; echo $?; done')
+    check(p.stdout == '0\n1\n', p)
+    p = c.call('caddy_same_config() { return 1; }; adopt_site alpha.test yes')
+    check(p.returncode == 1 and '  ! 不能接管 alpha.test：' + REASONS['odd'] + '。\n' in p.stdout, p)
+    unchanged(c, before)
     # A site from another file cannot be seen, so nothing may be changed.
     handwritten(c, ONE)
     c.config.write_text(c.config.read_text().replace('before.test {', 'import more/*\nbefore.test {'))
