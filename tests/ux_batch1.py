@@ -10,6 +10,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -93,6 +94,8 @@ class Fixture:
 
     def tool(self, name, body):
         path = self.root / 'bin' / name
+        # Debian 11 without merged /usr keeps mv, tar and others in /bin only.
+        body = re.sub(r'/usr/bin/([a-z0-9]+)', lambda x: shutil.which(x[1], path='/usr/bin:/bin') or x[0], body)
         path.write_text('#!/bin/bash\n' + body + '\n')
         path.chmod(0o700)
 
@@ -751,7 +754,7 @@ HELP = {'status': '用法：ecaddy status\n查看 Caddy 是否在运行，以及
         'install': '用法：ecaddy install\n从 Caddy 官方软件源安装 Caddy。已经安装时只显示版本。\n',
         'update': '用法：ecaddy update [--check]\n更新这个脚本，不影响反代、证书和 Caddy 本身。更新前会备份旧脚本。\n'
                   '  --check   只检查有没有新版本\n',
-        'info': '用法：ecaddy info <你的域名>\n查看一个站点的后端（或目录、网址）、证书和复制状态。\n',
+        'info': '用法：ecaddy info <你的域名>\n查看一个站点的后端（或目录、网址）、密码、证书和复制状态。\n',
         'version': '用法：ecaddy version\n显示脚本版本。\n'}
 
 
@@ -986,7 +989,7 @@ def site_info(c):
         p = c.cli('info', domain)
         check(p.returncode == 1 and p.stdout == '' and '没有找到这个站点：' + domain in p.stderr, p)
     check(c.cli('info').returncode == 2 and c.cli('info', 'a.test', 'b.test').returncode == 2, 'usage')
-    check('  info <你的域名>                查看一个站点的后端（或目录、网址）、证书和复制状态\n' in c.cli('-h').stdout, 'help')
+    check('  info <你的域名>                查看一个站点的后端（或目录、网址）、密码、证书和复制状态\n' in c.cli('-h').stdout, 'help')
 
 
 def site_page(c):

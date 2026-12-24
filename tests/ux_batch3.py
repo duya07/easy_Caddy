@@ -343,13 +343,15 @@ def section_refuses(c):
     """The generator itself refuses, whoever calls it."""
     evil = ['\n    respond "x"', '\r', '}', '{', '"', '\\', '`', '{env.HOME}', '\x7f']
     for kind, base in [('static', '/srv/a'), ('redirect', 'https://new.example.com/a')]:
-        for part in evil + (SPACES if kind == 'redirect' else ['\u0085']):
+        for part in evil + (SPACES if kind == 'redirect' else ['\u0080', '\u0085', '\u009f']):
             p = c.call(f'site_section alpha.test {kind} {shlex.quote(base + part + "z")}')
             check(p.returncode == 1 and not p.stdout, kind, repr(part), p)
     for kind, target in [('static', 'srv/a'), ('static', ''), ('redirect', 'ftp://x'), ('redirect', 'https://'), ('redirect', 'https://:80/'), ('redirect', 'https:///x'),
                          ('redirect', 'https://user@/x'), ('redirect', '/x'), ('other', '/srv/a')]:
         p = c.call(f'site_section alpha.test {kind} {shlex.quote(target)}')
         check(p.returncode == 1 and not p.stdout, kind, target, p)
+    p = c.call('site_section alpha.test static /srv/网站é\u00a0ÿ')
+    check(p.returncode == 0 and 'root * "/srv/网站é\u00a0ÿ"' in p.stdout, 'ordinary letters', p)
     p = c.call('site_section "alpha.test {" static /srv/a')
     check(p.returncode == 1 and not p.stdout, p)
 
