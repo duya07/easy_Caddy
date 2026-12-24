@@ -449,10 +449,10 @@ def running_caddy(c, start=True):
     c.config.write_text('{\n    admin 127.0.0.1:' + str(admin) + '\n    http_port ' + str(http) + '\n    https_port ' + str(https) +
                         '\n    default_bind 127.0.0.1\n    cert_issuer internal {\n        lifetime 72h\n    }\n    skip_install_trust\n    storage file_system ' +
                         str(c.root / 'storage') + '\n}\n')
+    load = f'"{c.suite.caddy}" reload --force --adapter caddyfile --config "$CADDYFILE" --address 127.0.0.1:{admin}'
     c.tool('systemctl', 'printf "%s\\n" "$*" >> "$UX_ROOT/service.trace"\ncase "$1" in\n'
-           ' reload) [ -e "$UX_ROOT/started" ] || exit 0\n'
-           '  "' + str(c.suite.caddy) + '" reload --force --adapter caddyfile --config "$CADDYFILE" --address 127.0.0.1:' + str(admin) + ' || exit 1\n'
-           '  [ ! -e "$UX_ROOT/fail-next-reload" ] || { rm "$UX_ROOT/fail-next-reload"; exit 1; };;\n'
+           ' reload) [ -e "$UX_ROOT/started" ] || exit 0\n  ' + load + ' || exit 1\n'
+           '  if [ -e "$UX_ROOT/fail-next-reload" ]; then rm "$UX_ROOT/fail-next-reload"; ' + load + '; sleep 1; exit 1; fi;;\n'
            ' is-active) echo active;; show) echo 0;; esac')
     env = {**c.env, 'XDG_DATA_HOME': str(c.root / 'home'), 'XDG_CONFIG_HOME': str(c.root / 'home')}
     running = []
@@ -682,6 +682,7 @@ def fixed_real_restore(c):
         check(c.cli('backup', fixed).returncode == 0, 'backup')
         before = exact(c)
         # The backup is loaded, then the restore fails: going back is a switch to the fixed copy as well.
+        # The failing reload loads twice, so that Caddy surely manages the certificate; otherwise the outage shows only sometimes.
         (c.root / 'fail-next-reload').touch()
         p = restore(c, automatic)
         got = served(https)
