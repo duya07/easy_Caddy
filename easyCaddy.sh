@@ -482,6 +482,9 @@ function caddy_restore_transaction() {
     return 1
 }
 
+# Caddy 的报错会带出配置里的内容，密码哈希不能显示出来
+caddy_hide_hashes() { sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g'; }
+
 # The adapter resolves imports relative to its input file, not the shell cwd.
 # Keep a private validation copy beside live; never place candidate bytes in live.
 function caddy_validate_live_context() (
@@ -493,9 +496,7 @@ function caddy_validate_live_context() (
     if message=$(sudo caddy validate --adapter caddyfile --config "$validation" 2>&1); then
         printf '  配置检查通过，Caddy 可以读取这份配置。\n'
     else
-        # Caddy 的报错会带出配置里的内容，密码哈希不能显示出来
-        message=$(sed -E 's/\$(2[aby]|argon2id)\$[^[:space:]",]*/***/g' <<< "$message")
-        printf '配置检查没有通过，原文件不会被替换。具体原因：\n%s\n' "$message" >&2
+        printf '配置检查没有通过，原文件不会被替换。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2
         return 1
     fi
 )
@@ -557,7 +558,7 @@ undo_last() {
     if ! undo_load; then ui_warn '没有可以撤销的改动。'; return 1; fi
     undo_current "$CADDYFILE" "$PROXY_CONFIG_FILE" || return 1
     age=$((($(date +%s) - UNDO_TIME) / 60)); [ "$age" -ge 0 ] || age=0
-    ui_field '将撤销：' "$UNDO_ACTION（$age 分钟前）"
+    _ui_block '' '  ' '' "将撤销：$UNDO_ACTION（$age 分钟前）"
     [ "$confirm" = yes ] || ui_confirm '确认撤销？[Y/n，回车=撤销]：' || return 1
     work=$(mktemp -d) || return 1
     if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
@@ -1713,11 +1714,11 @@ function restart_caddy() {
 }
 
 #--------------------------------------------
-# backup_create <输出文件>：把配置打包成 0600 的 tar.gz
+# backup_write <输出文件>：把配置打包成 0600 的 tar.gz（不拿锁）
 #   内容：Caddy 配置目录、脚本设置目录、反代登记（相对 / 的路径）和 MANIFEST；
 #   不含 Caddy 的证书存储、锁文件和临时文件。读通后才改名到位，失败不留半成品。
 #--------------------------------------------
-backup_create() (
+backup_write() (
     umask 077
     set -o pipefail
     local output directory stage='' archive='' path
@@ -1729,8 +1730,6 @@ backup_create() (
     trap '[ -z "$stage" ] || rm -rf -- "$stage"; [ -z "$archive" ] || rm -f -- "$archive"' EXIT
     stage=$(mktemp -d "$directory/.easy-caddy-backup.XXXXXX") &&
         archive=$(mktemp "$directory/.easy-caddy-backup.XXXXXX") && mkdir -- "$stage/files" || return 1
-    # 尽量避开正在进行的配置事务
-    [ ! -d "$CADDY_CONFIG_DIR" ] || caddy_config_lock 2>/dev/null || :
     cd / || return 1
     for path in "$CADDY_CONFIG_DIR" "$EASY_CADDY_CONFIG_DIR" "$PROXY_CONFIG_FILE"; do
         [ ! -L "$path" ] || { certificate_error "符号链接不能备份：$path"; return 1; }
@@ -1748,11 +1747,334 @@ backup_create() (
         find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 -r sha256sum --
     } > "$stage/MANIFEST" && mv -- "$stage/MANIFEST" MANIFEST || return 1
     { printf 'MANIFEST\0'; cat -- "$stage/list"; } > "$stage/entries" || return 1
-    tar --numeric-owner --null --no-recursion -T "$stage/entries" -czf "$archive" || return 1
+    # 带上用户名和组名：重装后 caddy 用户的编号可能变。硬链接展开成普通文件，恢复时只认普通文件
+    tar --hard-dereference --null --no-recursion -T "$stage/entries" -czf "$archive" || return 1
     tar -tzf "$archive" >/dev/null || return 1
     mv -T -- "$archive" "$output" || return 1
     archive=''
 )
+
+# backup_create <输出文件>：尽量避开正在进行的配置事务；已经拿着配置锁时直接用 backup_write
+backup_create() (
+    umask 077
+    [ "$EUID" != 0 ] || [ ! -d "$CADDY_CONFIG_DIR" ] || caddy_config_lock 2>/dev/null || :
+    backup_write "${1:-}"
+)
+
+backup_default_path() {
+    local base path number=1
+    base=$BACKUP_OUTPUT_DIR/easy-caddy-backup-$(date +%Y%m%d-%H%M%S)
+    path=$base.tar.gz
+    while [ -e "$path" ] || [ -L "$path" ]; do number=$((number+1)); path=$base-$number.tar.gz; done
+    printf '%s\n' "$path"
+}
+
+# backup_now [文件]
+backup_now() {
+    local output=${1:-}
+    [ -n "$output" ] || output=$(backup_default_path)
+    [[ "$output" == /* ]] || output=$PWD/$output
+    [ -f "$CADDYFILE" ] && [ ! -L "$CADDYFILE" ] || { certificate_error "没有找到可以备份的 Caddyfile：$CADDYFILE"; return 1; }
+    [ -d "$(dirname -- "$output")" ] || { certificate_error "目录不存在：$(dirname -- "$output")"; return 1; }
+    backup_create "$output" || { ui_warn '备份没有成功。'; return 1; }
+    ui_ok "已备份：$output"
+    ui_sub '不含证书；备份里可能有密码或私钥，不要发给别人。'
+}
+
+#--------------------------------------------
+# 从备份恢复：先完整校验，再逐个文件换。目录和三个锁文件始终留在原地，
+# 整个目录改名会让别的进程拿到另一把锁。
+#--------------------------------------------
+# restore_unpack <备份文件> <工作目录>：校验并解到 <工作目录>/files，不碰现有文件
+# 返回 0 通过，1 不完整或被改过，2 版本不认识
+restore_unpack() (
+    set -o pipefail
+    local work=$2 format version created
+    # 先复制再检查，检查的和使用的是同一份内容
+    cp -- "$1" "$work/archive" && tar -xzOf "$work/archive" MANIFEST > "$work/manifest" 2>/dev/null || return 1
+    { IFS= read -r format && IFS= read -r version && IFS= read -r created; } < "$work/manifest" || return 1
+    [[ "$format" =~ ^format=[1-9][0-9]*$ ]] || return 1
+    [ "$format" = format=1 ] || return 2
+    [[ "$version" == script_version=* && "$created" =~ ^created_utc=[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z$ ]] || return 1
+    # 解包前看清单：escape 样式下一个成员只占一行，类型取首字符（硬链接是 h）
+    LC_ALL=C tar --quoting-style=escape -tzf "$work/archive" > "$work/names" 2>/dev/null &&
+        LC_ALL=C tar --quoting-style=escape -tvzf "$work/archive" > "$work/verbose" 2>/dev/null || return 1
+    cut -c1 -- "$work/verbose" | paste -d' ' - "$work/names" |
+        R_CADDY=${CADDY_CONFIG_DIR#/} R_SETTINGS=${EASY_CADDY_CONFIG_DIR#/} R_REGISTRY=${PROXY_CONFIG_FILE#/} \
+        R_FILE=${CADDYFILE#/} R_STATE=${CERT_STATE_DIR#/} R_UNDO=${EASY_CADDY_UNDO_DIR#/} LC_ALL=C awk '
+        function under(path, root) { return path == root || index(path, root "/") == 1 }
+        BEGIN { caddy=ENVIRON["R_CADDY"]; settings=ENVIRON["R_SETTINGS"]; registry=ENVIRON["R_REGISTRY"]
+            file=ENVIRON["R_FILE"]; state=ENVIRON["R_STATE"]; undo=ENVIRON["R_UNDO"] }
+        {
+            type=substr($0,1,1); name=substr($0,3)
+            if (type == "d") sub(/\/$/, "", name)
+            if (type !~ /^[dl-]$/ || name ~ /(^|\/)\.?\.?(\/|$)/ || (name in seen)) bad=1
+            seen[name]=type
+            if (name == "MANIFEST" || name == registry || name == file) { if (type != "-") bad=1 }
+            if (name == "MANIFEST" || name == registry) next
+            if (!under(name, caddy) && !under(name, settings)) { bad=1; next }
+            if (name == caddy || name == settings) { if (type != "d") bad=1; next }
+            # 上级必须是包里的真实目录，不能经过链接
+            parent=name; sub(/\/[^\/]*$/, "", parent)
+            if (seen[parent] != "d") bad=1
+            # 锁和撤销记录不属于备份，它们所在的目录也不能被换成别的东西
+            if (name == file ".easy-caddy.lock" || name == state "/sync.lock" || name == state "/automation.lock" || under(name, undo)) bad=1
+            if ((under(state, name) || under(undo, name)) && type != "d") bad=1
+        }
+        END { exit (bad || !("MANIFEST" in seen) || !(file in seen)) ? 1 : 0 }' || return 1
+    mkdir -- "$work/files" && tar -C "$work/files" --same-owner -xpzf "$work/archive" 2>/dev/null && cd -- "$work/files" || return 1
+    [ -z "$(find . \( ! -type f ! -type d ! -type l -o -type f -links +1 \) -print -quit)" ] || return 1
+    [ -f "${CADDYFILE#/}" ] && [ ! -L "${CADDYFILE#/}" ] && [ ! -L "${PROXY_CONFIG_FILE#/}" ] || return 1
+    # 按同样的写法重算清单，多一个、少一个、改过内容都对不上
+    { head -n 3 MANIFEST; find . -type f ! -path ./MANIFEST -printf '%P\0' | LC_ALL=C sort -z | xargs -0 -r sha256sum --; } |
+        cmp -s - MANIFEST
+)
+
+# restore_no_links：备份里的目录、Caddyfile 和登记，在现有系统里不能是链接
+restore_no_links() {
+    local entry
+    while IFS= read -r -d '' entry; do
+        [ ! -L "/$entry" ] || { ui_warn "现在的 /$entry 是链接，和备份里的不一样，没有恢复。"; return 1; }
+    done < <(cd -- "$RESTORE_WORK/files" && find . -mindepth 1 -type d -printf '%P\0'; printf '%s\0' "${CADDYFILE#/}" "${PROXY_CONFIG_FILE#/}")
+}
+
+# 次序固定：automation.lock → 配置锁 → sync.lock，与续签设置一致
+restore_lock() {
+    local file
+    certificate_state_prepare || return 1
+    [ -d "$CADDY_CONFIG_DIR" ] || mkdir -m 755 -- "$CADDY_CONFIG_DIR" || return 1
+    for file in "$CERT_STATE_DIR/automation.lock" "$CERT_STATE_DIR/sync.lock"; do
+        { [ ! -e "$file" ] && [ ! -L "$file" ]; } || dependency_safe_record "$file" || { certificate_error "状态对象不安全：$file"; return 1; }
+    done
+    exec {RESTORE_LOCK_A}> "$CERT_STATE_DIR/automation.lock" || return 1
+    flock -x -w 20 "$RESTORE_LOCK_A" || { certificate_error '另一项证书设置正在保存，请稍后再试。'; return 1; }
+    caddy_config_lock || return 1
+    exec {RESTORE_LOCK_B}> "$CERT_STATE_DIR/sync.lock" || return 1
+    flock -x -w 20 "$RESTORE_LOCK_B" || { certificate_error '证书正在复制，请稍后再试。'; return 1; }
+}
+
+restore_unlock() {
+    exec {RESTORE_LOCK_B}>&- {CADDY_LOCK_FD}<&- {RESTORE_LOCK_A}>&-
+}
+
+restore_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+restore_is_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+
+# restore_keep_original <路径>：把原件连同类型、属主、权限存一份
+restore_keep_original() {
+    mkdir -p -- "$RESTORE_WORK/saved${1%/*}" && cp -a -T -- "$1" "$RESTORE_WORK/saved$1"
+}
+
+# restore_plan：列出要换的和要移走的，并存好全部原件；这一步不改动任何现有文件
+restore_plan() {
+    local entry live last=''
+    RESTORE_PUT=() RESTORE_GONE=()
+    while IFS= read -r -d '' entry; do
+        RESTORE_PUT+=("/$entry"); live=/$entry
+        restore_exists "$live" || continue
+        if restore_is_dir "$live" && restore_is_dir "$RESTORE_WORK/files$live"; then continue; fi
+        restore_keep_original "$live" || return 1
+    done < <(cd -- "$RESTORE_WORK/files" && find . -mindepth 1 -printf '%P\0')
+    # 脚本设置目录和登记要与备份一致，多出来的移走；Caddy 配置目录里多出来的不动
+    while IFS= read -r -d '' live; do
+        ! restore_exists "$RESTORE_WORK/files$live" || continue
+        [ -z "$last" ] || [[ "$live" != "$last"/* ]] || continue
+        case "$live" in "$CERT_STATE_DIR/automation.lock"|"$CERT_STATE_DIR/sync.lock"|"$EASY_CADDY_UNDO_DIR"|"$EASY_CADDY_UNDO_DIR"/*) continue ;; esac
+        case "$CERT_STATE_DIR/ $EASY_CADDY_UNDO_DIR/" in "$live"/*|*" $live"/*) continue ;; esac
+        restore_keep_original "$live" || return 1
+        RESTORE_GONE+=("$live"); last=$live
+    done < <(find "$EASY_CADDY_CONFIG_DIR" -mindepth 1 -print0; ! restore_exists "$PROXY_CONFIG_FILE" || printf '%s\0' "$PROXY_CONFIG_FILE")
+}
+
+# restore_put <来源> <目标>：在同一目录写好再改名，不会出现半个文件
+restore_put() {
+    if restore_is_dir "$1"; then cp -a -T -- "$1" "$2"; return; fi
+    RESTORE_TEMP=$(mktemp "${2%/*}/.easy-caddy-restore.XXXXXX") &&
+        cp -a -T --remove-destination -- "$1" "$RESTORE_TEMP" && mv -fT -- "$RESTORE_TEMP" "$2" || return 1
+    RESTORE_TEMP=''
+}
+
+# restore_swap：每一步先记账再动手，账本用来倒着退回
+restore_swap() {
+    local live source
+    for live in "${RESTORE_GONE[@]}"; do
+        RESTORE_LOG+=("old:$live"); rm -rf -- "$live" || return 1
+    done
+    for live in "${RESTORE_PUT[@]}"; do
+        source=$RESTORE_WORK/files$live
+        # 不在三处之下的只是上级目录，例如 /etc
+        case "$live" in "$CADDY_CONFIG_DIR"|"$CADDY_CONFIG_DIR"/*|"$EASY_CADDY_CONFIG_DIR"|"$EASY_CADDY_CONFIG_DIR"/*|"$PROXY_CONFIG_FILE") ;; *) continue ;; esac
+        if restore_is_dir "$source"; then
+            if restore_is_dir "$live"; then RESTORE_LOG+=("attr:$(stat -c %u:%g:%a -- "$live"):$live")
+            else
+                if restore_exists "$live"; then RESTORE_LOG+=("old:$live"); rm -f -- "$live" || return 1
+                else RESTORE_LOG+=("new:$live"); fi
+                mkdir -- "$live" || return 1
+            fi
+            chown --reference="$source" -- "$live" && chmod --reference="$source" -- "$live" || return 1
+        else
+            if restore_exists "$live"; then RESTORE_LOG+=("old:$live"); else RESTORE_LOG+=("new:$live"); fi
+            ! restore_is_dir "$live" || rm -rf -- "$live" || return 1
+            restore_put "$source" "$live" || return 1
+        fi
+    done
+}
+
+# restore_rollback：按账本倒着退回；有一项没退成就返回 1
+restore_rollback() {
+    local i kind path owner mode saved failed=0
+    [ -z "$RESTORE_TEMP" ] || rm -f -- "$RESTORE_TEMP" || failed=1
+    for ((i=${#RESTORE_LOG[@]}-1; i>=0; i--)); do
+        kind=${RESTORE_LOG[i]%%:*}; path=${RESTORE_LOG[i]#*:}
+        case "$kind" in
+            new) rm -rf -- "$path" || failed=1 ;;
+            attr)
+                mode=${path%%:/*}; path=/${path#*:/}
+                owner=${mode%:*}; mode=${mode##*:}
+                chown -- "$owner" "$path" && chmod -- "$mode" "$path" || failed=1 ;;
+            old)
+                saved=$RESTORE_WORK/saved$path
+                if restore_exists "$path"; then
+                    if restore_is_dir "$path" && ! restore_is_dir "$saved"; then rm -rf -- "$path"
+                    elif ! restore_is_dir "$path" && restore_is_dir "$saved"; then rm -f -- "$path"; fi || failed=1
+                fi
+                restore_put "$saved" "$path" || failed=1 ;;
+        esac
+    done
+    return "$failed"
+}
+
+# restore_fail [退出码]：退回原样并结束整个恢复；退回途中不再理会中断
+restore_fail() {
+    trap '' INT TERM HUP
+    if [ "${#RESTORE_LOG[@]}" = 0 ]; then ui_warn '没有恢复，现在的配置没有改动。'
+    elif restore_rollback; then
+        ui_warn '恢复没有成功，已经退回原来的配置。'
+        if [ "$RESTORE_RELOADED" = yes ] && ! systemctl reload caddy; then
+            ui_warn 'Caddy 没能重新加载原来的配置，请运行：ecaddy restart'
+        fi
+    else
+        RESTORE_KEEP=yes
+        ui_warn "恢复没有成功，原来的文件也没能全部放回。原件在：$RESTORE_WORK/saved"
+    fi
+    exit "${1:-1}"
+}
+
+# restore_from <备份文件> [yes]
+restore_from() (
+    umask 077
+    local source=$1 confirm=${2:-ask} answer backup count created mode message domain root rule missing=no running=no
+    local RESTORE_WORK='' RESTORE_KEEP=no RESTORE_TEMP='' RESTORE_RELOADED=no RESTORE_LOCK_A RESTORE_LOCK_B
+    local -a RESTORE_LOG=() RESTORE_PUT=() RESTORE_GONE=()
+    local broken='这份备份不完整或被改过，没有恢复。'
+    check_caddy_installed || { ui_warn '请先安装 Caddy：ecaddy install'; return 1; }
+    [[ "$source" == /* ]] || source=$PWD/$source
+    restore_exists "$source" || { ui_warn "找不到备份文件：$source"; return 1; }
+    mode=$(stat -c %a -- "$source") || return 1
+    if [ ! -f "$source" ] || [ -L "$source" ] || [ "$(stat -c %u -- "$source")" != 0 ] || (( (8#$mode & 0022) != 0 )); then
+        ui_warn "$broken"; return 1
+    fi
+    certificate_controlled_path "$BACKUP_OUTPUT_DIR" || return 1
+    trap '[ -z "$RESTORE_WORK" ] || [ "$RESTORE_KEEP" = yes ] || rm -rf -- "$RESTORE_WORK"' EXIT
+    RESTORE_WORK=$(mktemp -d "$BACKUP_OUTPUT_DIR/.easy-caddy-restore.XXXXXX") || return 1
+    restore_unpack "$source" "$RESTORE_WORK"
+    case "$?" in
+        0) ;;
+        2) ui_warn '这份备份由更新的版本生成，请先更新脚本：ecaddy update'; return 1 ;;
+        *) ui_warn "$broken"; return 1 ;;
+    esac
+    restore_no_links || return 1
+    created=$(sed -n '3s/^created_utc=//p' "$RESTORE_WORK/manifest")
+    count=$(PROXY_CONFIG_FILE=$RESTORE_WORK/files$PROXY_CONFIG_FILE proxy_registry_domains | wc -l)
+    backup=$(backup_default_path)
+    printf '  备份时间：%s\n  反代：%s 个\n' "$(date -d "$created" '+%F %H:%M:%S')" "$count"
+    ui_warn '会替换现在的 Caddyfile、反代登记、续签和复制设置'
+    ui_field '现在的配置会先备份到' "$backup"
+    if [ "$confirm" != yes ]; then
+        ui_read answer '确认恢复？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
+        case "${answer,,}" in y|yes) ;; *) ui_sub '已取消，没有改动。'; return 1 ;; esac
+    fi
+
+    restore_lock && restore_no_links || return 1
+    if ! backup_write "$backup"; then ui_warn '现在的配置没有备份成功，没有恢复。'; return 1; fi
+    # 从这里起，中断和失败都要退回；输出端关闭不能让退回半途而废
+    trap '' PIPE
+    trap 'restore_fail 130' INT; trap 'restore_fail 143' TERM; trap 'restore_fail 129' HUP
+    restore_plan && restore_swap || restore_fail
+    if ! message=$(caddy validate --adapter caddyfile --config "$CADDYFILE" 2>&1); then
+        printf '备份里的配置没有通过检查。具体原因：\n%s\n' "$message" | caddy_hide_hashes >&2
+        restore_fail
+    fi
+    if systemctl is-active --quiet caddy 2>/dev/null; then
+        running=yes; RESTORE_RELOADED=yes
+        systemctl reload caddy || restore_fail
+    fi
+    trap '' INT TERM HUP
+    undo_clear
+    restore_unlock
+    rm -rf -- "$RESTORE_WORK"; RESTORE_WORK=''
+    trap - INT TERM HUP PIPE
+
+    ui_ok "已恢复 $count 个反代。"
+    root=$(certificate_storage_root 2>/dev/null) && while IFS= read -r domain; do
+        certificate_select_pair "$root" "$domain" >/dev/null 2>&1
+        [ "$?" != 2 ] || { missing=yes; break; }
+    done < <(proxy_registry_domains)
+    [ "$missing" = no ] || ui_sub '没有证书的域名会自动重新申请，通常几十秒。'
+    [ "$running" = yes ] || ui_sub 'Caddy 没有在运行，启动后生效：ecaddy restart'
+    # 它自己要拿同步锁，所以放在放锁之后；没装好不影响已经恢复的配置
+    if ! install_certificate_sync_timer >/dev/null; then
+        domain=$(certificate_read_domains 2>/dev/null | head -n 1)
+        if [ -n "$domain" ]; then message="ecaddy cert copy $domain"
+        else
+            domain=$(certificate_automation_domains 2>/dev/null | head -n 1)
+            rule=$(certificate_automation_read "$domain" 2>/dev/null)
+            if [[ "$rule" == on\ * ]]; then rule=${rule#on }; message="ecaddy cert renew $domain --days ${rule%% *}"
+            else message="ecaddy cert renew $domain --off"; fi
+        fi
+        ui_warn "后台证书任务没有装好，可以重试：$message"
+    fi
+    return 0
+)
+
+# restore_choose：列出最近的备份，也可以输入路径
+restore_choose() {
+    local entry answer i
+    local -a files=()
+    while IFS= read -r -d '' entry; do files+=("${entry#* }"); done < <(
+        find "$BACKUP_OUTPUT_DIR" -maxdepth 1 -type f -name 'easy-caddy-backup-*.tar.gz' -printf '%T@ %p\0' 2>/dev/null |
+            LC_ALL=C sort -z -rn | head -z -n 10)
+    if [ "${#files[@]}" = 0 ]; then ui_sub "$BACKUP_OUTPUT_DIR 下没有备份，可以输入备份文件的路径。"
+    else for i in "${!files[@]}"; do ui_item "$((i+1))" "${files[i]##*/}"; done; fi
+    ui_read answer '编号或备份文件路径（直接回车返回）：' || return 1
+    answer=$(proxy_trim "$answer")
+    [ -n "$answer" ] || return 0
+    if [[ "$answer" =~ ^[0-9]{1,2}$ ]]; then
+        i=$((10#$answer))
+        [ "$i" -ge 1 ] && [ "$i" -le "${#files[@]}" ] || { ui_warn "没有编号 $answer。"; return 1; }
+        answer=${files[i-1]}
+    fi
+    printf '\n'
+    restore_from "$answer"
+}
+
+backup_menu() {
+    local choice
+    while true; do
+        ui_page '备份与恢复'
+        ui_item 1 '立即备份'
+        ui_item 2 '从备份恢复'
+        ui_item 0 '返回'
+        ui_read choice '请选择：' || return 1
+        case "$choice" in
+            1) backup_now ;;
+            2) printf '\n'; restore_choose ;;
+            0|q|Q|'') return 0 ;;
+            *) ui_warn "没有选项 $choice，请输入菜单里的编号。" ;;
+        esac
+        ui_pause || return 1
+    done
+}
 
 #--------------------------------------------
 # 卸载 Caddy：先备份，再停后台任务、purge，最后清理脚本自己的登记与设置
@@ -1761,7 +2083,7 @@ backup_create() (
 function remove_caddy() {
     local confirm unit backup timer failed=0 caddy_active=no
     local -a stopped=()
-    backup=$BACKUP_OUTPUT_DIR/easy-caddy-backup-$(date +%Y%m%d-%H%M%S).tar.gz
+    backup=$(backup_default_path)
     ui_warn '将要执行：'
     ui_sub '· 卸载 Caddy，所有站点立即停止访问'
     ui_sub "· 删除 $CADDY_CONFIG_DIR（含手写配置和历史备份）"
@@ -1804,6 +2126,7 @@ function remove_caddy() {
     [ "$failed" = 0 ] || ui_warn '有些文件没能删除，请按上面的提示检查。'
     ui_ok "Caddy 已卸载。配置备份：$backup"
     ui_sub '备份里可能有密码或私钥，不要发给别人。'
+    ui_sub "重装后可以恢复：ecaddy restore $backup"
     return "$failed"
 }
 
@@ -2167,6 +2490,7 @@ show_menu() {
     ui_item 13 '检查 / 更新脚本' '不影响配置与证书'
     ui_item 14 '卸载 Caddy' '删除配置' '31'
     ui_item 15 '依赖卸载' '默认只卸本脚本装的'
+    ui_item 17 '备份与恢复'
     ui_item 18 '撤销上次改动'
     printf '\n'
     ui_item 0 '退出'
@@ -4900,6 +5224,18 @@ EOF
 撤销最近一次添加、修改或删除反代，或访问密码的改动。之后又改过配置的，不会撤销。
 EOF
         ;;
+    backup)
+        cat <<'EOF'
+用法：ecaddy backup [文件]
+备份 Caddy 配置、反代登记、续签和复制设置。不含证书，恢复后 Caddy 会按需重新申请。
+EOF
+        ;;
+    restore)
+        cat <<'EOF'
+用法：ecaddy restore <备份文件> [-y]
+用备份替换现在的配置。恢复前会自动再备份一次，失败时退回原样。
+EOF
+        ;;
     status)
         cat <<'EOF'
 用法：ecaddy status
@@ -4987,6 +5323,8 @@ Caddy 服务：
   caddyfile                      用编辑器修改 Caddyfile（先校验再生效）
 
 安装与维护：
+  backup [文件]                  备份配置和设置（不含证书）
+  restore <备份文件>             从备份恢复，失败时退回原样
   install                        安装 Caddy（官方 APT 源）
   update [--check]               更新本脚本；--check 只检查不更新
   version                        显示版本
@@ -5153,6 +5491,13 @@ ecaddy_cli() {
             [ "$yes" = yes ] || ui_interactive || { ecaddy_usage_error undo '不在终端里运行时，需要加 -y。'; return 2; }
             ecaddy_need_caddy || return 1
             undo_last "$yes" ;;
+        backup)
+            [ "${#args[@]}" -le 1 ] || { ecaddy_usage_error backup '最多一个参数：[文件]。'; return 2; }
+            backup_now "${args[0]:-}" ;;
+        restore)
+            [ "${#args[@]}" = 1 ] || { ecaddy_usage_error restore '需要一个参数：<备份文件>。'; return 2; }
+            [ "$yes" = yes ] || ui_interactive || { ecaddy_usage_error restore '不在终端里运行时，需要加 -y。'; return 2; }
+            restore_from "${args[0]}" "$yes" ;;
         cert)
             local sub=${args[0]:-}
             args=("${args[@]:1}")
@@ -5248,7 +5593,7 @@ ecaddy_cli() {
             esac ;;
         *)
             certificate_error "未知命令：$command"
-            ecaddy_suggest '' "$command" add edit rm ls info auth undo cert status restart reload check logs caddyfile install update version help
+            ecaddy_suggest '' "$command" add edit rm ls info auth undo backup restore cert status restart reload check logs caddyfile install update version help
             printf '运行 ecaddy -h 查看全部命令。\n' >&2
             return 2 ;;
     esac
@@ -5315,6 +5660,7 @@ while true; do
             if [ "$update_result" = 10 ]; then exit 0; fi ;;
         14) ui_page '卸载 Caddy'; remove_caddy ;;
         15) ui_page '依赖卸载'; dependency_uninstall_menu ;;
+        17) backup_menu || break; continue ;;
         18) ui_page '撤销上次改动'; undo_last ;;
         0|q|Q) printf '退出脚本。\n'; exit 0 ;;
         '') continue ;;

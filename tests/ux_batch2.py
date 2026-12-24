@@ -3,7 +3,9 @@
 import argparse
 import base64
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import os
 from pathlib import Path
 import pty
@@ -13,12 +15,14 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import termios
 import threading
 import time
 
 sys.dont_write_bytecode = True
-from ux_batch1 import Fixture, Suite, add_site, check, columns, menu, rule, state_110  # noqa: E402,F401
+from ux_batch1 import (Fixture, Suite, add_site, backups, check, columns, installed_state, menu, order,  # noqa: E402,F401
+                       rule, state_110)
 
 
 # I1: the registry and the Caddyfile can disagree, for example after a manual purge and reinstall.
@@ -498,7 +502,7 @@ def undo_round_trips(c):
             check(p.returncode == 0 and '已撤销：取消 alpha.test 的访问密码' in p.stdout and both(c) == first, p)
             check(c.cli('auth', 'alpha.test', '--off').returncode == 0 and c.cli(*args, stdin=PASSWORD).returncode == 0, 'again')
         code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('确认撤销？[Y/n，回车=撤销]：', '\n')], size=(24, 100))
-        check(code == 0 and '  将撤销： ' + action + '（0 分钟前）\n' in out and '  ✓ 已撤销：' + action + '\n' in out, args, out)
+        check(code == 0 and '  将撤销：' + action + '（0 分钟前）\n' in out and '  ✓ 已撤销：' + action + '\n' in out, args, out)
         check(both(c) == before and not record.exists(), 'byte for byte, once', args)
         p = c.cli('undo', '-y')
         check(p.returncode == 1 and NOTHING in p.stdout and both(c) == before, p)
@@ -610,6 +614,487 @@ def undo_locking(c):
     check('alpha.test' not in c.config.read_text() and not (c.state / 'undo').exists(), 'undone once')
 
 
+# G: backup and restore. Every refusal and every failure must leave the files exactly as they were.
+BROKEN = '! 这份备份不完整或被改过，没有恢复。'
+ROLLED_BACK = '! 恢复没有成功，已经退回原来的配置。'
+LOCKS = ['config/Caddyfile.easy-caddy.lock', 'state/automation.lock', 'state/sync.lock']
+
+
+def exact(c, *places):
+    """Type, mode, owner and content of everything a restore may touch; symlinks are never followed."""
+    result = {}
+    for place in places or ('config', 'state', 'registry'):
+        top = c.root / place
+        for path in [top, *sorted(top.rglob('*'))] if not top.is_symlink() and top.is_dir() else [top]:
+            if path.is_symlink() or path.exists():
+                info = path.lstat()
+                body = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+                result[str(path.relative_to(c.root))] = (info.st_mode, info.st_uid, info.st_gid, body)
+    return result
+
+
+def rich_state(c):
+    """State with every kind of object a real server has, then a backup of it. Returns (backup, what it holds)."""
+    installed_state(c)
+    outside = c.root / 'outside'
+    outside.mkdir()
+    (outside / 'secret.pem').write_text('outside')
+    config = c.root / 'config'
+    (config / 'linked').symlink_to(outside)
+    (config / 'dangling').symlink_to('../nowhere')
+    (config / 'line\nbreak').write_text('odd name')
+    (config / 'pair-a').write_text('same inode')
+    os.link(config / 'pair-a', config / 'pair-b')
+    key = config / 'easy-caddy-fixed/alpha.test/.pair.abc123/alpha.test.key'
+    key.chmod(0o600)
+    for path in [key, key.parent, key.parent.parent]:
+        os.chown(path, 65534, 65534)
+    (config / 'shared').mkdir()
+    (config / 'shared').chmod(0o2775)
+    for name in [*LOCKS, 'state/export-domains']:
+        (c.root / name).chmod(0o600)
+    c.config.chmod(0o644)
+    c.config.write_text(c.config.read_text() + 'alpha.test {\n' + auth_block() + proxy(LOCAL) + '}\n')
+    output = c.root / 'home/old.tar.gz'
+    p = c.cli('backup', output)
+    check(p.returncode == 0, p)
+    return output, exact(c)
+
+
+def change_everything(c):
+    config = c.root / 'config'
+    c.config.write_text(c.config.read_text().replace(LOCAL, 'http://127.0.0.1:19999') + 'later.test {\n    respond "later"\n}\n')
+    c.registry.write_text('later.test -> http://127.0.0.1:19999\n')
+    c.registry.chmod(0o640)
+    (config / 'sites with space/hand.caddy').write_text('changed')
+    (config / 'sites with space').chmod(0o711)
+    (config / 'later.caddy').write_text('stays')
+    (config / 'dangling').unlink()
+    (config / 'dangling').mkdir()
+    (config / 'dangling/inside').write_text('directory where the backup has a link')
+    (config / 'line\nbreak').unlink()
+    (c.root / 'config/shared').rmdir()
+    (c.root / 'config/shared').write_text('file where the backup has a directory')
+    (c.state / 'automation/later.test').write_text('on 30 waiting\n')
+    (c.state / 'automation/alpha.test').unlink()
+    (c.state / 'extra').mkdir()
+    (c.state / 'extra/deep').write_text('goes')
+    (c.state / 'undo').mkdir()
+    (c.state / 'undo/record').write_text('old record')
+    return exact(c)
+
+
+def restore(c, path, *options):
+    return c.cli('restore', path, *(options or ['-y']))
+
+
+def restore_round_trip(c):
+    output, saved = rich_state(c)
+    current = change_everything(c)
+    inodes = {x: (c.root / x).stat().st_ino for x in LOCKS + ['config', 'state']}
+    p = restore(c, output)
+    check(p.returncode == 0 and '  ✓ 已恢复 1 个反代。\n' in p.stdout, p)
+    now = exact(c)
+    temporary = lambda x: '/.' in x and '.pair.' not in x or '.candidate.' in x
+    for name, value in saved.items():
+        if not temporary(name):
+            check(now.get(name) == value, name, now.get(name), value)
+    # The Caddy directory keeps what the backup does not know; the script's own directory becomes the backup.
+    check(now['config/later.caddy'] == current['config/later.caddy'], 'extra file in the Caddy directory')
+    check({x for x in now if x.startswith('state')} == {x for x in saved if x.startswith('state') and not temporary(x)}, sorted(now))
+    check(inodes == {x: (c.root / x).stat().st_ino for x in inodes}, 'locks and directories must stay in place')
+    check((c.root / 'outside/secret.pem').read_text() == 'outside' and not (c.state / 'undo').exists(), 'outside, undo')
+    check((c.root / 'config/pair-a').read_text() == (c.root / 'config/pair-b').read_text() == 'same inode', 'hard links')
+    check(order(c)[-1] == 'systemctl enable --now easy-caddy-cert-sync.timer' and 'systemctl reload caddy' in order(c), order(c))
+    # The automatic backup holds what was replaced and can be restored as well.
+    automatic = [x for x in backups(c) if x.name.startswith('easy-caddy-backup-')]
+    check(len(automatic) == 1 and len(backups(c)) == 2 and str(automatic[0]) in p.stdout, backups(c))
+    # There "dangling" was a directory; following the link that is there now could write somewhere else.
+    p = restore(c, automatic[0])
+    check(p.returncode == 1 and 'config/dangling 是链接，和备份里的不一样，没有恢复。' in p.stdout and exact(c) == now, p)
+    (c.root / 'config/dangling').unlink()
+    p = restore(c, automatic[0])
+    check(p.returncode == 0, p)
+    again = exact(c)
+    for name in ['config/Caddyfile', 'registry', 'state/automation/later.test', 'config/dangling/inside', 'config/shared', 'state/extra/deep']:
+        check(again[name] == current[name], name, again.get(name))
+    check('state/automation/alpha.test' not in again, 'extra setting must go')
+
+
+def repack(source, target, change=lambda members: members, manifest=None, owner=None):
+    """Rewrite a backup; members are [TarInfo, data] and the checksums are recomputed unless manifest is given."""
+    with tarfile.open(source) as archive:
+        members = [[x, archive.extractfile(x).read() if x.isfile() else b''] for x in archive.getmembers()]
+    head = b''.join(members[0][1].splitlines(True)[:3])
+    members = change(members)
+    files = sorted((x.name.encode(), d) for x, d in members if x.isfile() and x.name != 'MANIFEST')
+    body = head + b''.join(hashlib.sha256(d).hexdigest().encode() + b'  ' + n + b'\n' for n, d in files if b'\n' not in n)
+    with tarfile.open(target, 'w:gz') as archive:
+        for info, data in members:
+            if info.name == 'MANIFEST':
+                data = manifest(body) if manifest else body
+            info.pax_headers = {}
+            info.size = len(data) if info.isfile() else 0
+            if owner:
+                info.uname, info.gname, info.uid, info.gid = owner
+            archive.addfile(info, io.BytesIO(data) if info.isfile() else None)
+
+
+def member(name, kind=tarfile.REGTYPE, link='', data=b'x', mode=0o644):
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname, info.mode = kind, link, mode
+    return [info, data if kind == tarfile.REGTYPE else b'']
+
+
+def simple_state(c):
+    installed_state(c)
+    output = c.root / 'home/old.tar.gz'
+    check(c.cli('backup', output).returncode == 0, 'backup')
+    c.registry.write_text('later.test -> http://127.0.0.1:19999\n')
+    c.config.write_text(c.config.read_text() + 'later.test {\n    respond "later"\n}\n')
+    return output, exact(c)
+
+
+def restore_refuses(c):
+    output, before = simple_state(c)
+    base = str(c.root).lstrip('/')
+    bad = c.root / 'home/bad.tar.gz'
+    outside = c.root / 'outside'
+    outside.mkdir()
+
+    def refused(label, text=BROKEN, path=bad):
+        kept = len(backups(c))
+        p = restore(c, path)
+        check(p.returncode == 1 and text in p.stdout, label, p)
+        check(exact(c) == before and len(backups(c)) == kept and not list(outside.iterdir()), label, 'something changed')
+        check(not any('reload' in x or 'enable' in x for x in order(c)), label, order(c))
+
+    # The rewriting helper itself produces an acceptable archive, so each refusal below has its own cause.
+    repack(output, bad)
+    p = c.call('mkdir "$UX_ROOT/unpack"; cd "$UX_ROOT/home" && restore_unpack bad.tar.gz "$UX_ROOT/unpack"')
+    check(p.returncode == 0, 'control', p)
+    add = lambda *x, **y: lambda members: members + [member(*x, **y)]
+    drop = lambda name: lambda members: [x for x in members if x[0].name != base + '/' + name]
+
+    def content(members):
+        return [[i, d + b'!' if i.name.endswith('hand.caddy') else d] for i, d in members]
+
+    def replaced(name, kind, link=''):
+        return lambda members: [member(i.name, kind, link) if i.name == base + '/' + name else [i, d] for i, d in members]
+
+    for label, change in {
+            'absolute path': add('/' + base + '/config/x'), 'absolute outside': add(str(outside / 'x')),
+            'dot dot': add(base + '/config/../outside/x'), 'leading dot dot': add('../x'), 'dot': add(base + '/config/./x'),
+            'elsewhere': add(base + '/outside/x'), 'sibling prefix': add(base + '/config-other', tarfile.DIRTYPE),
+            'duplicate': add(base + '/config/Caddyfile'), 'hard link': add(base + '/config/x', tarfile.LNKTYPE, base + '/config/Caddyfile'),
+            'character device': add(base + '/config/x', tarfile.CHRTYPE), 'block device': add(base + '/config/x', tarfile.BLKTYPE),
+            'fifo': add(base + '/config/x', tarfile.FIFOTYPE),
+            'Caddyfile is a link': replaced('config/Caddyfile', tarfile.SYMTYPE, str(outside / 'x')),
+            'registry is a link': replaced('registry', tarfile.SYMTYPE, str(outside / 'x')),
+            'config is a link': lambda m: [x for x in m if not x[0].name.startswith(base + '/config')] + [member(base + '/config', tarfile.SYMTYPE, str(outside))],
+            'state is a file': lambda m: [x for x in m if not x[0].name.startswith(base + '/state')] + [member(base + '/state')],
+            'member below a link': lambda m: m + [member(base + '/config/l', tarfile.SYMTYPE, str(outside)), member(base + '/config/l/x')],
+            'missing parent': add(base + '/config/none/x'), 'lock file': add(base + '/state/sync.lock'),
+            'config lock': add(base + '/config/Caddyfile.easy-caddy.lock'), 'undo': add(base + '/state/undo', tarfile.DIRTYPE),
+            'no Caddyfile': drop('config/Caddyfile'), 'no manifest': lambda m: m[1:]}.items():
+        repack(output, bad, change)
+        refused(label)
+    for label, change in {'changed content': content, 'extra file': add(base + '/config/x'), 'missing file': drop('registry')}.items():
+        with tarfile.open(output) as archive:
+            original = archive.extractfile('MANIFEST').read()
+        repack(output, bad, change, manifest=lambda body: original)
+        refused(label)
+    for label, change in {'no format': lambda b: b[9:], 'bad time': lambda b: b.replace(b'created_utc=', b'created_utc=$(touch x)'),
+                          'format=0': lambda b: b.replace(b'format=1', b'format=0'), 'trailing line': lambda b: b + b'x\n'}.items():
+        repack(output, bad, manifest=change)
+        refused(label)
+    for version in ['2', '10']:
+        repack(output, bad, add('new-layout/x'), manifest=lambda b: b.replace(b'format=1', b'format=' + version.encode()))
+        refused('newer', '! 这份备份由更新的版本生成，请先更新脚本：ecaddy update')
+    data = output.read_bytes()
+    for label, damaged in {'cut short': data[:len(data) // 2], 'trailing garbage': data + b'garbage', 'empty': b'', 'text': b'text'}.items():
+        bad.write_bytes(damaged)
+        refused(label)
+    bad.write_bytes(data)
+    for label, change in {'group writable': lambda: bad.chmod(0o620), 'world writable': lambda: bad.chmod(0o602),
+                          'other owner': lambda: (bad.chmod(0o600), os.chown(bad, 65534, 65534))}.items():
+        change()
+        refused(label)
+    bad.unlink()
+    refused('nothing there', '! 找不到备份文件：' + str(bad))
+    bad.symlink_to(output)
+    refused('link to a good backup')
+    bad.unlink()
+    refused('directory', path=c.root / 'home')
+    (c.root / 'bin/caddy').unlink()
+    refused('no Caddy', '! 请先安装 Caddy：ecaddy install', output)
+
+
+def restore_live_links(c):
+    output, _ = simple_state(c)
+    elsewhere = c.root / 'elsewhere'
+    for name in ['config/sites with space', 'config/Caddyfile', 'registry']:
+        (c.root / name).rename(elsewhere)
+        (c.root / name).symlink_to(elsewhere)
+        before, there = exact(c), elsewhere.lstat().st_ino
+        p = restore(c, output)
+        check(p.returncode == 1 and f'! 现在的 {c.root / name} 是链接，和备份里的不一样，没有恢复。' in p.stdout, p)
+        check(exact(c) == before and elsewhere.lstat().st_ino == there and backups(c) == [output], name)
+        (c.root / name).unlink()
+        elsewhere.rename(c.root / name)
+
+
+def restore_owner_names(c):
+    output, _ = simple_state(c)
+    target = c.root / 'home/names.tar.gz'
+    for owner, wanted in [(('nobody', 'nogroup', 12345, 12346), (65534, 65534)), (('no-such-user', 'no-such-group', 12345, 12346), (12345, 12346))]:
+        def change(members):
+            for info, _ in members:
+                if info.name.endswith('alpha.test.key'):
+                    info.uname, info.gname, info.uid, info.gid = owner
+            return members
+        repack(output, target, change)
+        p = restore(c, target)
+        info = (c.root / 'config/easy-caddy-fixed/alpha.test/.pair.abc123/alpha.test.key').stat()
+        check(p.returncode == 0 and (info.st_uid, info.st_gid) == wanted, owner, info, p)
+    # Names must be in the archive in the first place.
+    os.chown(c.root / 'config/Caddyfile.manual-backup.1', 65534, 65534)
+    check(c.cli('backup', c.root / 'home/new.tar.gz').returncode == 0, 'backup')
+    with tarfile.open(c.root / 'home/new.tar.gz') as archive:
+        info = archive.getmember(str(c.root).lstrip('/') + '/config/Caddyfile.manual-backup.1')
+        check((info.uname, info.gname) == ('nobody', 'nogroup'), info.uname)
+
+
+def restore_failures(c):
+    output, _ = rich_state(c)
+    before = change_everything(c)
+    # The backup's Caddyfile is well packed but wrong.
+    broken = c.root / 'home/broken.tar.gz'
+    name = str(c.root).lstrip('/') + '/config/Caddyfile'
+    with tarfile.open(output) as archive:
+        odd = [x.name for x in archive.getmembers() if '\n' in x.name]
+
+    def wrong(members):
+        return [[i, d + b'broken.test {\n    basic_auth {\n        me ' + HASH.encode() + b' extra words\n    }\n}\n' if i.name == name else d]
+                for i, d in members if i.name not in odd]
+    repack(output, broken, wrong)
+    p = restore(c, broken)
+    check(p.returncode == 1 and '备份里的配置没有通过检查' in p.stderr and ROLLED_BACK in p.stdout, p)
+    check(HASH not in p.stdout + p.stderr, 'hash shown')
+    check(exact(c) == before and 'systemctl reload caddy' not in order(c), 'validate', diff(before, exact(c)))
+    # Reload refused: the old files come back first, then they are loaded again.
+    c.tool('systemctl', 'case "$1" in is-active) exit 0;; reload) echo x >> "$UX_ROOT/reloads"; grep -q later.test "$CADDYFILE"; exit;; esac; exit 0')
+    p = restore(c, output)
+    check(p.returncode == 1 and ROLLED_BACK in p.stdout and 'ecaddy restart' not in p.stdout, p)
+    check(exact(c) == before and (c.root / 'reloads').read_text() == 'x\nx\n', 'reload', diff(before, exact(c)))
+    c.tool('systemctl', 'case "$1" in reload) exit 1;; esac; exit 0')
+    p = restore(c, output)
+    check(p.returncode == 1 and 'Caddy 没能重新加载原来的配置，请运行：ecaddy restart' in p.stdout and exact(c) == before, p)
+    c.tool('systemctl', 'exit 0')
+    # Any single step may fail; what was done so far is undone.
+    for tool in ['mv', 'chmod', 'chown', 'mkdir', 'rm']:
+        for number in [1, 2, 4, 9]:
+            count = c.root / 'count'
+            count.unlink(missing_ok=True)
+            c.tool(tool, 'case "$*" in *"$UX_ROOT/config"*|*"$UX_ROOT/state"*|*"$UX_ROOT/registry"*)\n case "$*" in *home/.easy-caddy-restore*/saved*) ;; *)\n'
+                   f'  echo x >> "$UX_ROOT/count"; [ "$(wc -l < "$UX_ROOT/count")" != {number} ] || exit 1;; esac;; esac\nexec /usr/bin/{tool} "$@"')
+            p = restore(c, output)
+            (c.root / 'bin' / tool).unlink()
+            if len(count.read_text().splitlines()) < number:
+                check(p.returncode == 0 and tool in ('mkdir', 'rm', 'chown', 'chmod'), tool, number, p)
+                check(exact(c) != before, 'restored')
+                rich_reset(c, before)
+                continue
+            check(p.returncode == 1 and exact(c) == before, tool, number, p, diff(before, exact(c)))
+    left = [x for x in backups(c) if x.name.startswith('.')]
+    check(not left and not list((c.root / 'config').rglob('.easy-caddy-restore*')), left)
+
+
+def diff(before, after):
+    return {x: (before.get(x), after.get(x)) for x in {*before, *after} if before.get(x) != after.get(x)}
+
+
+def rich_reset(c, state):
+    """Put back a state recorded by exact()."""
+    for place in ['config', 'state', 'registry']:
+        subprocess.run(['rm', '-rf', '--', str(c.root / place)], check=True)
+    for name, (mode, uid, gid, body) in state.items():
+        path = c.root / name
+        if isinstance(body, str):
+            path.symlink_to(body)
+        elif body is None:
+            path.mkdir()
+        else:
+            path.write_bytes(body)
+        os.lchown(path, uid, gid)
+        if not isinstance(body, str):
+            path.chmod(mode & 0o7777)
+    check(exact(c) == state, 'reset')
+
+
+def restore_interrupted(c):
+    output, _ = rich_state(c)
+    before = change_everything(c)
+    # A signal right after any replacement.
+    for number, name in [(1, 'INT'), (3, 'TERM'), (6, 'HUP'), (8, 'INT')]:
+        (c.root / 'count').unlink(missing_ok=True)
+        c.tool('mv', '/usr/bin/mv "$@" || exit 1\ncase "$*" in *.easy-caddy-restore.*)\n echo x >> "$UX_ROOT/count"\n'
+               f' [ "$(wc -l < "$UX_ROOT/count")" != {number} ] || kill -{name} "$PPID";; esac')
+        p = restore(c, output)
+        check(p.returncode == 128 + getattr(signal, 'SIG' + name) and ROLLED_BACK in p.stdout, number, name, p)
+        check(len((c.root / 'count').read_text().splitlines()) > number, 'nothing was put back')
+        check(exact(c) == before, number, name, diff(before, exact(c)))
+    (c.root / 'bin/mv').unlink()
+    # Ctrl-C reaches the whole process group, here while everything is swapped and being checked.
+    real = os.path.realpath(c.root / 'bin/caddy')
+    (c.root / 'bin/caddy').unlink()
+    c.tool('caddy', 'case "$*" in validate*"$CADDYFILE") : > "$UX_ROOT/paused"; sleep 30;; esac\nexec ' + real + ' "$@"')
+    run = subprocess.Popen(['/bin/bash', str(c.suite.script), 'restore', str(output), '-y'], env=c.env, start_new_session=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + 30
+    while not (c.root / 'paused').exists():
+        check(run.poll() is None and time.monotonic() < deadline, 'never paused')
+        time.sleep(.05)
+    check(exact(c)['registry'] != before['registry'], 'must be in the middle')
+    # Meanwhile nobody else can take any of the three locks.
+    for name in LOCKS:
+        with open(c.root / name) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                check(False, 'lock was free', name)
+            except BlockingIOError:
+                pass
+    os.killpg(run.pid, signal.SIGINT)
+    text = run.communicate(timeout=30)[0]
+    check(run.returncode == 130 and ROLLED_BACK in text and exact(c) == before, text, diff(before, exact(c)))
+    check(not [x for x in backups(c) if x.name.startswith('.')], backups(c))
+
+
+def restore_rollback_fails(c):
+    output, before = simple_state(c)
+    (c.root / 'bin/systemctl').unlink()
+    c.tool('systemctl', '[ "$1" != reload ] || { : > "$UX_ROOT/failing"; exit 1; }\nexit 0')
+    c.tool('mv', 'if [ -e "$UX_ROOT/failing" ]; then case "$*" in *"$UX_ROOT/registry") exit 1;; esac; fi\nexec /usr/bin/mv "$@"')
+    p = restore(c, output)
+    found = re.search(r'原来的文件也没能全部放回。原件在：(\S+)\n', p.stdout)
+    check(p.returncode == 1 and found and ROLLED_BACK not in p.stdout, p)
+    check(Path(found[1] + str(c.registry)).read_bytes() == before['registry'][3], 'the original must be where it says')
+    check(exact(c)['config/Caddyfile'] == before['config/Caddyfile'], 'the rest still goes back')
+
+
+def restore_locks(c):
+    output, before = simple_state(c)
+    c.tool('flock', 'a=()\nfor x in "$@"; do [ "$x" != 20 ] || x=1; a+=("$x"); done\nexec /usr/bin/flock "${a[@]}"')
+    for name in LOCKS:
+        with open(c.root / name) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = restore(c, output)
+            check(p.returncode == 1 and '错误：' in p.stderr and exact(c) == before and backups(c) == [output], name, p)
+    # The order is fixed: whoever holds the first lock keeps restore away from the others.
+    with open(c.root / LOCKS[1]) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run = subprocess.Popen(['/bin/bash', str(c.suite.script), 'restore', str(output), '-y'], env=c.env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while run.poll() is None:
+            for name in [LOCKS[0], LOCKS[2]]:
+                with open(c.root / name) as other:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            time.sleep(.05)
+    (c.root / 'bin/flock').unlink()
+    # A failing automatic backup stops everything.
+    c.tool('sha256sum', 'case "$PWD" in *.easy-caddy-backup.*) exit 1;; esac\nexec /usr/bin/sha256sum "$@"')
+    p = restore(c, output)
+    check(p.returncode == 1 and '! 现在的配置没有备份成功，没有恢复。' in p.stdout and exact(c) == before and backups(c) == [output], p)
+
+
+def restore_prompts(c):
+    output, before = simple_state(c)
+    p = restore(c, output, '--')
+    check(p.returncode == 2 and '-y' in p.stderr and exact(c) == before, p)
+    argv = ['/bin/bash', c.suite.script, 'restore', output]
+    for answer in ['\n', 'n\n', '\x04']:
+        code, out = c.terminal(argv, [('确认恢复？[y/N]：', answer)], size=(40, 200))
+        check(code == 1 and '已取消' in out and exact(c) == before and backups(c) == [output], out)
+    check(re.search(r'  备份时间：\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\n  反代：1 个\n  ! 会替换现在的 Caddyfile、反代登记、续签和复制设置\n'
+                    r'  现在的配置会先备份到 ' + re.escape(str(c.root / 'home')) + r'/easy-caddy-backup-\d{8}-\d{6}\.tar\.gz\n', out), out)
+    code, out = c.terminal(argv, [('确认恢复？[y/N]：', 'y\n')], size=(40, 44))
+    check(code == 0 and '✓ 已恢复 1 个反代。' in out and '没有证书的域名会自动重新申请' in out and exact(c) != before, out)
+    check('Caddy 没有在运行' not in out, out)
+    # Stopped Caddy stays stopped.
+    (c.root / 'active-caddy').unlink()
+    (c.root / 'order.trace').unlink()
+    p = restore(c, output)
+    check(p.returncode == 0 and '  Caddy 没有在运行，启动后生效：ecaddy restart\n' in p.stdout, p)
+    check(not any(x.split()[1] in ('start', 'restart', 'reload') for x in order(c)), order(c))
+    # The background job is separate: its failure neither undoes the restore nor hides it.
+    c.tool('systemctl', 'case "$*" in *enable*) exit 1;; esac; exit 0')
+    p = restore(c, output)
+    check(p.returncode == 0 and '✓ 已恢复 1 个反代。' in p.stdout and '后台证书任务没有装好，可以重试：ecaddy cert copy alpha.test' in p.stdout, p)
+
+
+def backup_menu(c):
+    installed_state(c)
+    p = menu(c, '17\n1\n2\n\n0\n0\n')
+    made = backups(c)
+    check(len(made) == 1 and '  ✓ 已备份：' + str(made[0]) + '\n  不含证书；备份里可能有密码或私钥，不要发给别人。\n' in p.stdout, p)
+    check(re.search(r'\n    1  立即备份\n    2  从备份恢复\n    0  返回\n', p.stdout) and '    1  ' + made[0].name + '\n' in p.stdout, p)
+    # Newest first, ten at most, other files not offered.
+    for number in range(12):
+        path = c.root / f'home/easy-caddy-backup-20250101-0000{number:02d}.tar.gz'
+        path.write_bytes(made[0].read_bytes())
+        path.chmod(0o600)
+        os.utime(path, (1000 + number, 1000 + number))
+    (c.root / 'home/other.tar.gz').write_text('x')
+    c.registry.write_text('later.test -> http://127.0.0.1:19999\n')
+    p = menu(c, '17\n2\n99\n0\n0\n')
+    listed = re.findall(r'\n +(\d+)  (easy-caddy-backup-\S+)', p.stdout)
+    check(listed == [(str(i + 1), x) for i, x in enumerate([made[0].name] + [f'easy-caddy-backup-20250101-0000{n:02d}.tar.gz' for n in range(11, 2, -1)])], listed)
+    check('没有编号 99' in p.stdout and 'later.test' in c.registry.read_text(), p)
+    p = menu(c, '17\n2\n1\ny\n0\n0\n')
+    check('✓ 已恢复 1 个反代。' in p.stdout and c.registry.read_text().startswith('alpha.test'), p)
+    c.registry.write_text('later.test -> http://127.0.0.1:19999\n')
+    p = menu(c, '17\n2\n' + str(made[0]) + '\ny\n0\n0\n')
+    check('✓ 已恢复 1 个反代。' in p.stdout and c.registry.read_text().startswith('alpha.test'), p)
+
+
+def backup_command(c):
+    installed_state(c)
+    p = c.cli('backup')
+    check(p.returncode == 0 and re.fullmatch(r'easy-caddy-backup-\d{8}-\d{6}\.tar\.gz', backups(c)[0].name), p)
+    check(backups(c)[0].stat().st_mode & 0o777 == 0o600, 'mode')
+    first = backups(c)[0].read_bytes()
+    p = c.execute(['/bin/bash', '-c', 'cd "$UX_ROOT/home" && exec /bin/bash "$1" backup mine.tar.gz', '_', c.suite.script])
+    check(p.returncode == 0 and '✓ 已备份：' + str(c.root / 'home/mine.tar.gz') in p.stdout, p)
+    for args, code in [((c.root / 'home/mine.tar.gz',), 1), ((c.root / 'none/x.tar.gz',), 1), (('a', 'b'), 2)]:
+        p = c.cli('backup', *args)
+        check(p.returncode == code and p.stderr.startswith('错误：') and '✓' not in p.stdout and len(backups(c)) == 2, args, p)
+    check(backups(c)[0].read_bytes() == first, 'untouched')
+    c.config.unlink()
+    p = c.cli('backup')
+    check(p.returncode == 1 and '没有找到可以备份的 Caddyfile' in p.stderr and len(backups(c)) == 2, p)
+
+
+def uninstall_then_restore(c):
+    output, saved = rich_state(c)
+    output.unlink()
+    p = c.call('remove_caddy', 'yes\n')
+    check(p.returncode == 0 and len(backups(c)) == 1, p)
+    backup = backups(c)[0]
+    check('\n  重装后可以恢复：ecaddy restore ' + str(backup) + '\n' in p.stdout, p)
+    check(not (c.root / 'config').exists() and not c.registry.exists() and not (c.root / 'worker/easyCaddy.sh').exists(), 'uninstalled')
+    p = restore(c, backup)
+    check(p.returncode == 1 and '请先安装 Caddy：ecaddy install' in p.stdout and not (c.root / 'config').exists(), p)
+    (c.root / 'bin/caddy').symlink_to(c.suite.caddy)
+    p = restore(c, backup)
+    check(p.returncode == 0 and '✓ 已恢复 1 个反代。' in p.stdout, p)
+    now = exact(c)
+    for name, value in saved.items():
+        if name not in LOCKS and not ('/.' in name and '.pair.' not in name or '.candidate.' in name):
+            check(now.get(name) == value, name, now.get(name), value)
+    check((c.root / 'worker/easyCaddy.sh').read_bytes() == c.suite.script.read_bytes() and
+          'systemctl enable --now easy-caddy-cert-sync.timer' in order(c), 'background job')
+
+
 CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('i1-edit-adds-missing-site-again', edit_missing_site),
          ('i1-complex-site-still-refused', complex_site_refused),
@@ -633,7 +1118,19 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('h-menu-hint', undo_menu_hint),
          ('h-later-changes-and-damaged-records', undo_refusals),
          ('h-failures-and-records', undo_failures),
-         ('h-lock-and-two-at-once', undo_locking)]
+         ('h-lock-and-two-at-once', undo_locking),
+         ('g-backup-command', backup_command),
+         ('g-backup-menu', backup_menu),
+         ('g-restore-round-trip', restore_round_trip),
+         ('g-restore-refuses-bad-archives', restore_refuses),
+         ('g-restore-stops-at-live-links', restore_live_links),
+         ('g-restore-owners-by-name', restore_owner_names),
+         ('g-restore-failures-roll-back', restore_failures),
+         ('g-restore-interrupted-rolls-back', restore_interrupted),
+         ('g-restore-says-where-originals-are', restore_rollback_fails),
+         ('g-restore-locks', restore_locks),
+         ('g-restore-prompts-and-services', restore_prompts),
+         ('g-uninstall-then-restore', uninstall_then_restore)]
 
 
 def main():
