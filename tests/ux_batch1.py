@@ -411,6 +411,9 @@ def install_missing_packages(c):
             ('W: Failed to fetch http://first.example.com/InRelease  Temporary failure resolving\nE: Failed to fetch http://second.example.com/x.deb  404  Not Found', 'second.example.com'),
             ('E: Failed to fetch http://deb.debian.org/debian/dists/bullseye/InRelease  Temporary failure resolving', ''),
             ('E: Failed to fetch http://deb.debian.org/debian/pool/x_404.deb  Could not connect', ''),
+            # A wrong clock, and a warning about some other source, are not the reason either.
+            ('E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).', ''),
+            ('W: Failed to fetch http://other.example.com/InRelease  404  Not Found\nE: Failed to fetch http://deb.debian.org/x.deb  Temporary failure resolving', ''),
             ('E: Unable to correct problems, you have held broken packages.', '')]:
         (c.root / 'apt.err').write_text(error + '\n')
         for step in ['update', 'install -y debian-keyring']:
