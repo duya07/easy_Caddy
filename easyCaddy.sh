@@ -4853,10 +4853,12 @@ certificate_automation_describe() {
 # Only the marked TLS segment is ours; the rest of the user's site is retained.
 certificate_fixed_copy() (
     umask 077
-    local cert=$1 domain=$2 base stage key=${1%.crt}.key
-    base=$(dirname -- "$CADDYFILE")/easy-caddy-fixed/$domain
+    local cert=$1 domain=$2 top base stage key=${1%.crt}.key
+    top=$(dirname -- "$CADDYFILE")/easy-caddy-fixed
+    base=$top/$domain
     certificate_controlled_path "$base" || return 1
-    mkdir -p -m 755 -- "$base" || return 1
+    # Caddy 通常以 caddy 用户运行，两级目录都要能进入；mkdir -p -m 只管最后一级，旧版因此把上一级建成了 700
+    mkdir -p -- "$base" && chmod 755 -- "$top" "$base" || return 1
     stage=$(mktemp -d "$base/.pair.XXXXXX") || return 1
     if ! cp -- "$cert" "$stage/$domain.crt" || ! cp -- "$key" "$stage/$domain.key" ||
         ! chmod 600 -- "$stage/$domain.crt" "$stage/$domain.key" ||
@@ -4914,10 +4916,17 @@ certificate_policy_candidate() {
     fi
 }
 
+# certificate_fixed_discard <本次新建的副本目录>：切换没有成功时删掉，不留多余的私钥；配置里用到了就保留
+certificate_fixed_discard() {
+    [[ "$1" == "$(dirname -- "$CADDYFILE")"/easy-caddy-fixed/*/.pair.* ]] || return 0
+    grep -Fq -- "$1/" "$CADDYFILE" 2>/dev/null
+    [ "$?" != 1 ] || rm -rf -- "$1"
+}
+
 certificate_automation_set() (
     umask 077
     local domain=${1:-} mode=${2:-} days=${3:-30} origin=${4:-menu} root cert='' rule ratio phase
-    local directory lock_fd work file stage backup candidate_copy result old_rule saved_mode saved_days saved_phase keep_work=0 config_changed=0 restore_work
+    local directory lock_fd work file stage backup candidate_copy result old_rule saved_mode saved_days saved_phase keep_work=0 config_changed=0 restore_work fixed_pair=''
     validate_proxy_domain "$domain" >/dev/null || return 1
     domain=${domain,,}; domain=${domain%.}
     case "$mode" in
@@ -4972,7 +4981,7 @@ certificate_automation_set() (
         phase=fixed
     fi
     work=$(mktemp -d "$(dirname -- "$CADDYFILE")/.easy-caddy-policy.XXXXXX") || return 1
-    trap 'case "${stage:-}" in "$directory"/.rule.*) rm -f -- "$stage";; esac; [ -z "${candidate_copy:-}" ] || rm -f -- "$candidate_copy"; if [ "$keep_work" = 0 ]; then rm -rf -- "$work"; fi' EXIT
+    trap 'case "${stage:-}" in "$directory"/.rule.*) rm -f -- "$stage";; esac; [ -z "${candidate_copy:-}" ] || rm -f -- "$candidate_copy"; if [ "$keep_work" = 0 ]; then rm -rf -- "$work"; fi; certificate_fixed_discard "$fixed_pair"' EXIT
     caddy_config_lock || return 1
     stat -c '%d:%i:%u:%g:%a:%s:%y:%z' -- "$CADDYFILE" > "$work/original.identity" &&
         cp -p -- "$CADDYFILE" "$work/original.caddy" || return 1
@@ -4983,6 +4992,7 @@ certificate_automation_set() (
     fi
     if [ "$mode" = off ] && [ -n "$cert" ]; then
         cert=$(certificate_fixed_copy "$cert" "$domain") || return 1
+        fixed_pair=${cert%/*}
         printf '    tls %s %s\n' "$(log_rotation_quote "$cert")" "$(log_rotation_quote "${cert%.crt}.key")" > "$work/policy"
     elif [ "$mode" = on ]; then
         printf '    tls {\n        renewal_window_ratio %s\n    }\n' "${ratio:-0.33333333}" > "$work/policy"

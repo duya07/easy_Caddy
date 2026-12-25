@@ -617,6 +617,44 @@ def fixed_reload_counts(c):
     check(p.returncode == 0 and MAY_BE_DOWN in p.stdout and (c.state / 'automation/alpha.test').read_text() == 'off 0 fixed\n', p)
 
 
+def fixed_readable(c):
+    """The packaged Caddy runs as its own user, so it must be able to reach the fixed copy."""
+    leaf = c.certificate('alpha.test')
+    for path in [leaf, leaf.with_suffix('.key')]:
+        os.chown(path, 65534, 65534)
+    add_site(c)
+    top = c.root / 'config/easy-caddy-fixed'
+    for state in ['first use', 'left closed by an older version']:
+        if state != 'first use':
+            check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'on again')
+            top.chmod(0o700)
+        p = c.cli('cert', 'renew', 'alpha.test', '--off')
+        check(p.returncode == 0, state, p)
+        pair = Path(re.search('tls "([^"]+)"', c.config.read_text())[1]).parent
+        check(pair.parent.parent == top, pair)
+        for path in [top, pair.parent]:
+            check(path.stat().st_uid == 0 and path.stat().st_mode & 0o777 == 0o755, state, path, oct(path.stat().st_mode))
+        # The key itself stays private to that user.
+        for path, mode in [(pair, 0o700), (pair / 'alpha.test.key', 0o600), (pair / 'alpha.test.crt', 0o600)]:
+            check(path.stat().st_uid == 65534 and path.stat().st_mode & 0o777 == mode, state, path, oct(path.stat().st_mode))
+
+
+def fixed_failure_leaves_no_key(c):
+    """The background job retries every minute; a refused switch must not leave another copy of the key each time."""
+    c.certificate('alpha.test')
+    add_site(c)
+    before = c.config.read_bytes()
+    copies = lambda: list((c.root / 'config').glob('easy-caddy-fixed/alpha.test/.pair.*'))
+    c.tool('systemctl', 'case "$1" in show) case "$*" in *User*) echo root;; *) echo 0;; esac;; is-active) echo active;; reload) [ ! -e "$UX_ROOT/refuse" ];; esac')
+    (c.root / 'refuse').write_text('')
+    for _ in range(2):
+        p = c.cli('cert', 'renew', 'alpha.test', '--off')
+        check(p.returncode == 1 and c.config.read_bytes() == before and copies() == [], copies(), p)
+    (c.root / 'refuse').unlink()
+    p = c.cli('cert', 'renew', 'alpha.test', '--off')
+    check(p.returncode == 0 and len(copies()) == 1 and str(copies()[0]) in c.config.read_text(), copies(), p)
+
+
 def fixed_restore_counts(c):
     c.certificate('alpha.test')
     add_site(c)
@@ -1793,6 +1831,8 @@ CASES = [('i1-delete-when-site-is-gone', delete_missing_site),
          ('k-fixed-certificate-lines', fixed_lines),
          ('k-second-reload-when-fixed-changes', fixed_reload_counts),
          ('k-second-reload-on-restore', fixed_restore_counts),
+         ('k-fixed-copy-readable-by-caddy-user', fixed_readable),
+         ('k-refused-switch-leaves-no-key', fixed_failure_leaves_no_key),
          ('k-real-caddy-background-fixes-certificate', fixed_real_background),
          ('k-real-caddy-manual-edit', fixed_real_manual_edit),
          ('k-real-caddy-restore-and-go-back', fixed_real_restore),
