@@ -394,6 +394,38 @@ def install_failures(c):
         check(c.cli('install').returncode == 1, fault, 'exit status')
 
 
+def install_missing_packages(c):
+    """Retrying cannot help when the package source itself no longer has the files."""
+    package_tools(c)
+    without_caddy(c)
+    retry = '  网络正常后重新运行安装即可，不会影响已有配置。\n'
+    advice = ('  软件源里找不到需要的文件：{}\n  常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。\n'
+              '  请换成可用的软件源，或升级系统后再安装。已有配置不受影响。\n')
+    for error, host in [
+            ('E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/j/jq/jq_1.6_amd64.deb  404  Not Found [IP: 192.0.2.1 80]', 'deb.debian.org'),
+            ('E: Failed to fetch https://user:secret@mirror.example.com:8443/debian/pool/x.deb  404  Not Found', 'mirror.example.com:8443'),
+            ("E: The repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.", 'old.example.com'),
+            ("E: The repository 'http://old.example.com/ubuntu focal Release' no longer has a Release file.", 'old.example.com'),
+            ('E: 仓库 “http://old.example.com/ubuntu focal Release” 没有 Release 文件。', 'old.example.com'),
+            ('E: Release file for http://old.example.com/debian/dists/buster/InRelease is expired (invalid since 9d).', 'old.example.com'),
+            ('W: Failed to fetch http://first.example.com/InRelease  Temporary failure resolving\nE: Failed to fetch http://second.example.com/x.deb  404  Not Found', 'second.example.com'),
+            ('E: Failed to fetch http://deb.debian.org/debian/dists/bullseye/InRelease  Temporary failure resolving', ''),
+            ('E: Failed to fetch http://deb.debian.org/debian/pool/x_404.deb  Could not connect', ''),
+            ('E: Unable to correct problems, you have held broken packages.', '')]:
+        (c.root / 'apt.err').write_text(error + '\n')
+        for step in ['update', 'install -y debian-keyring']:
+            c.tool('apt-get', 'echo "normal output"\ncase "$*" in "' + step + '"*) cat -- "$UX_ROOT/apt.err" >&2; exit 100;; esac')
+            p = c.cli('install')
+            check(p.returncode == 1 and '! 安装没有完成：' in p.stdout and 'normal output' in p.stdout, step, p)
+            check(error in p.stderr and 'secret' not in p.stdout, 'the original error stays visible', p)
+            check((advice.format(host) if host else retry) in p.stdout and (retry in p.stdout) == (not host), step, error, p)
+    # An earlier warning must not explain a later, unrelated failure.
+    c.tool('apt-get', 'echo "W: http://old.example.com/x  404  Not Found" >&2')
+    c.env['FAULT'] = 'key-download'
+    p = c.cli('install')
+    check(p.returncode == 1 and '下载 Caddy 软件源密钥' in p.stdout and retry in p.stdout, p)
+
+
 CONFIRM = ['! 将要执行：', '· 卸载 Caddy，所有站点立即停止访问', '· 删除 Caddy 申请的全部证书；重装并重新添加站点后才会重新申请',
            '· 删除反代登记、续签和复制设置、脚本的两个后台任务', '保留：ecaddy 命令、已经复制出去的证书']
 
@@ -977,7 +1009,8 @@ def site_info(c):
     p = c.cli('info', 'alpha.test')
     check(p.returncode == 0 and p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  正在等待签发\n  复制  未开启\n  密码  未设置\n', p)
     journal(c, challenge('dns', 'NXDOMAIN'))
-    check('  ! 证书没有签发：域名还没有解析（3 分钟前）\n' in c.cli('info', 'ALPHA.test').stdout, 'reason')
+    # One site was asked for, so the advice belongs here even without a terminal.
+    check('  ! 证书没有签发：域名还没有解析（3 分钟前）\n  ' + REASONS['dns'][1] + '\n  改好后不用重新添加，Caddy 会自动重试。\n' in c.cli('info', 'ALPHA.test').stdout, 'reason')
     c.certificate('alpha.test', 54)
     copying(c, 'alpha.test')
     p = c.cli('info', 'alpha.test')
@@ -1128,6 +1161,7 @@ CASES = [('a1-lost-status-is-not-a-failure', sync_status_lost),
          ('a2-script-update-refreshes-worker', worker_refresh_after_update),
          ('a4-install-overwrites-key-without-asking', install_success),
          ('a4-install-stops-at-every-failed-step', install_failures),
+         ('a4-install-explains-missing-packages', install_missing_packages),
          ('b5-uninstall-backs-up-then-cleans', uninstall_complete),
          ('b5-backup-contents-and-manifest', backup_contents),
          ('b5-backup-failure-stops-uninstall', uninstall_backup_failure),

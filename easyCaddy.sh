@@ -67,17 +67,36 @@ function check_caddy_installed() {
 # 密钥和源列表先下载到临时目录，完整成功后才安装到位；任何一步失败都停下并返回 1。
 function install_caddy() (
     local work
+    # install_caddy_failed <哪一步> [apt]：第二个参数为 apt 时，从 apt 的报错判断是不是软件源的问题
     install_caddy_failed() {
+        local missing=''
         ui_warn "安装没有完成：$1。"
-        ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
+        # 文件 404，或仓库没有 / 已过期的 Release 文件：重试没有用
+        [ "${2:-}" != apt ] ||
+            missing=$(grep -m1 -E ' 404 |(^|[^A-Za-z])Release (file|文件)' -- "$work/apt.err" 2>/dev/null)
+        if [ -n "$missing" ]; then
+            missing=$(grep -oE "https?://[^][:space:]/'\"”]+" <<< "$missing" | head -n 1)
+            missing=${missing#*://}
+            ui_sub "软件源里找不到需要的文件：${missing##*@}"
+            ui_sub '常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。'
+            ui_sub '请换成可用的软件源，或升级系统后再安装。已有配置不受影响。'
+        else
+            ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
+        fi
         return 1
+    }
+    # install_caddy_apt <参数…>：运行 apt-get；报错照常显示，另存一份用来判断原因
+    install_caddy_apt() {
+        local rc
+        { sudo apt-get "$@" 2>&1 1>&3 3>&- | tee -- "$work/apt.err" >&2; rc=${PIPESTATUS[0]}; } 3>&1
+        return "$rc"
     }
     echo "开始安装 Caddy..."
     work=$(mktemp -d) || { install_caddy_failed '无法创建临时目录'; return 1; }
     trap 'rm -rf -- "$work"' EXIT
-    sudo apt-get update || { install_caddy_failed '更新软件包索引'; return 1; }
-    sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg curl jq openssl util-linux ||
-        { install_caddy_failed '安装所需工具'; return 1; }
+    install_caddy_apt update || { install_caddy_failed '更新软件包索引' apt; return 1; }
+    install_caddy_apt install -y debian-keyring debian-archive-keyring apt-transport-https gnupg curl jq openssl util-linux ||
+        { install_caddy_failed '安装所需工具' apt; return 1; }
 
     # 官方 GPG key
     curl -1sSLf -o "$work/key.asc" 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' && [ -s "$work/key.asc" ] ||
@@ -92,8 +111,8 @@ function install_caddy() (
     sudo install -D -m 644 -- "$work/caddy.list" "$CADDY_APT_LIST" ||
         { install_caddy_failed '保存 Caddy 软件源列表'; return 1; }
 
-    sudo apt-get update || { install_caddy_failed '更新 Caddy 软件源索引'; return 1; }
-    sudo apt-get install -y caddy || { install_caddy_failed '安装 caddy 软件包'; return 1; }
+    install_caddy_apt update || { install_caddy_failed '更新 Caddy 软件源索引' apt; return 1; }
+    install_caddy_apt install -y caddy || { install_caddy_failed '安装 caddy 软件包' apt; return 1; }
     check_caddy_installed || { install_caddy_failed '安装后找不到 caddy 命令'; return 1; }
     echo "Caddy 安装成功！"
 )
@@ -2246,7 +2265,7 @@ proxy_site_summary() {
     else
         ui_say 33 '正在等待签发'
         CERT_FAILURE_STATE=''
-        if [ -t 1 ]; then certificate_failure_show "$name"; else certificate_failure_show "$name" title; fi
+        certificate_failure_show "$name"
     fi
 
     certificate_copy_registered "$name" 2>/dev/null; rc=$?
