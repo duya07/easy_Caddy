@@ -403,13 +403,16 @@ def install_missing_packages(c):
               '  请换成可用的软件源，或升级系统后再安装。已有配置不受影响。\n')
     clock = ('  软件源的文件显示还没生效，多半是这台服务器的时间慢了。\n'
              '  先用 date 查看时间，校准后重新运行安装。已有配置不受影响。\n')
+    # apt says the same thing for an abandoned source and for a clock that runs fast, so name both.
+    expired = ('  软件源的文件已过期：{}\n  先用 date 查看时间；时间不对就校准后重新运行安装。\n'
+               '  时间没错，就是系统版本停止维护了，请更换软件源或升级系统。\n  已有配置不受影响。\n')
     for error, host in [
             ('E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/j/jq/jq_1.6_amd64.deb  404  Not Found [IP: 192.0.2.1 80]', 'deb.debian.org'),
             ('E: Failed to fetch https://user:secret@mirror.example.com:8443/debian/pool/x.deb  404  Not Found', 'mirror.example.com:8443'),
             ("E: The repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.", 'old.example.com'),
             ("E: The repository 'http://old.example.com/ubuntu focal Release' no longer has a Release file.", 'old.example.com'),
             ('E: 仓库 “http://old.example.com/ubuntu focal Release” 没有 Release 文件。', 'old.example.com'),
-            ('E: Release file for http://old.example.com/debian/dists/buster/InRelease is expired (invalid since 9d).', 'old.example.com'),
+            ('E: Release file for http://old.example.com/debian/dists/buster/InRelease is expired (invalid since 9d).', expired),
             ('W: Failed to fetch http://first.example.com/InRelease  Temporary failure resolving\nE: Failed to fetch http://second.example.com/x.deb  404  Not Found', 'second.example.com'),
             ('E: Failed to fetch http://deb.debian.org/debian/dists/bullseye/InRelease  Temporary failure resolving', ''),
             ('E: Failed to fetch http://deb.debian.org/debian/pool/x_404.deb  Could not connect', ''),
@@ -422,7 +425,7 @@ def install_missing_packages(c):
             ('W: Release file for http://other.example.com/InRelease is not valid yet (invalid for another 3h).\nE: Unable to correct problems, you have held broken packages.', ''),
             # apt's own Chinese wording: "not valid yet" also says expired, only the part in brackets differs.
             ('E: http://deb.debian.org/debian/dists/trixie/InRelease 的 Release 文件已经过期(已经过期了 2小时 59分 50秒)。该仓库的更新将不会应用。', clock),
-            ('E: http://old.example.com/debian/dists/buster/InRelease 的 Release 文件已经过期(自 9天 0小时 0分 0秒 起处于无效状态)。该仓库的更新将不会应用。', 'old.example.com'),
+            ('E: http://old.example.com/debian/dists/buster/InRelease 的 Release 文件已经过期(自 9天 0小时 0分 0秒 起处于无效状态)。该仓库的更新将不会应用。', expired),
             # APT::Color puts escape codes before and after "E: ".
             ("\x1b[1;31mE: \x1b[0mThe repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.\x1b[0m", 'old.example.com'),
             ('\x1b[1;31mE: \x1b[0mFailed to fetch http://old.example.com/x.deb  404  Not Found\x1b[0m', 'old.example.com'),
@@ -436,9 +439,21 @@ def install_missing_packages(c):
             p = c.cli('install')
             check(p.returncode == 1 and '! 安装没有完成：' in p.stdout and 'normal output' in p.stdout, step, p)
             check(error in p.stderr and 'secret' not in p.stdout, 'the original error stays visible', p)
-            expected = clock if host == clock else advice.format(host) if host else retry
-            shown = [x for x in [retry, clock, '软件源里找不到需要的文件'] if x in p.stdout]
+            expected = host.format('old.example.com') if host in (clock, expired) else advice.format(host) if host else retry
+            shown = [x for x in [retry, clock, '软件源的文件已过期', '软件源里找不到需要的文件'] if x in p.stdout]
             check(expected in p.stdout and len(shown) == 1, step, error, p)
+    # Only Chinese and English wording is known, so apt is asked for English in any other language.
+    c.tool('apt-get', 'printf "%s|%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$UX_ROOT/lang.trace"; exit 100')
+    before = {x: c.env.pop(x, None) for x in ['LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE']}
+    for env, seen in [({'LANG': 'de_DE.UTF-8'}, 'C|'), ({'LANG': 'en_US.UTF-8', 'LANGUAGE': 'en_US:de'}, 'C|en_US:de'), ({'LC_ALL': 'ja_JP.UTF-8', 'LANG': 'zh_CN.UTF-8'}, 'C|'),
+                      ({'LANG': 'zh_CN.UTF-8'}, '|'), ({'LANG': 'en_US.UTF-8', 'LANGUAGE': 'zh_CN:zh'}, '|zh_CN:zh'), ({'LC_ALL': 'zh_CN.UTF-8', 'LANG': 'de_DE.UTF-8'}, 'zh_CN.UTF-8|')]:
+        (c.root / 'lang.trace').unlink(missing_ok=True)
+        c.env.update(env)
+        c.cli('install')
+        for x in env:
+            del c.env[x]
+        check((c.root / 'lang.trace').read_text() == seen + '\n', env, (c.root / 'lang.trace').read_text())
+    c.env.update({x: y for x, y in before.items() if y is not None})
     # An earlier warning must not explain a later, unrelated failure.
     c.tool('apt-get', 'echo "W: http://old.example.com/x  404  Not Found" >&2')
     c.env['FAULT'] = 'key-download'

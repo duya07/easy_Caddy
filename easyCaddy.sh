@@ -69,32 +69,45 @@ function install_caddy() (
     local work
     # install_caddy_failed <哪一步> [apt]：第二个参数为 apt 时，从 apt 的报错判断是不是软件源的问题
     install_caddy_failed() {
-        local errors='' missing early='not valid yet|已经过期了'
+        local errors='' missing early='not valid yet|已经过期了' expired='is expired|起处于无效状态'
         ui_warn "安装没有完成：$1。"
-        # 去掉颜色码后只看 E: 开头的错误行。文件 404，或仓库没有 / 已过期的 Release 文件：重试没有用
+        # 去掉颜色码后只看 E: 开头的错误行。文件 404 或仓库没有 Release 文件：软件源的问题，重试没有用
         # “not valid yet”是本机时间慢了；apt 的中文译文把它写成“已经过期(已经过期了 …)”，真过期是“已经过期(自 … 起处于无效状态)”
+        # 真过期分不清是软件源停更还是本机时间快了，两种都要说
         [ "${2:-}" != apt ] ||
             errors=$(sed 's/\x1b\[[0-9;]*m//g' -- "$work/apt.err" 2>/dev/null |
                 grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))')
-        missing=$(grep -m1 -vE "$early" <<< "$errors")
+        missing=$(grep -m1 -vE "$early|$expired" <<< "$errors")
         if [ -n "$missing" ]; then
-            missing=$(grep -oE "https?://[^][:space:]/'\"”]+" <<< "$missing" | head -n 1)
-            missing=${missing#*://}
-            ui_sub "软件源里找不到需要的文件：${missing##*@}"
+            ui_sub "软件源里找不到需要的文件：$(install_caddy_host "$missing")"
             ui_sub '常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。'
             ui_sub '请换成可用的软件源，或升级系统后再安装。已有配置不受影响。'
         elif grep -qE "$early" <<< "$errors"; then
             ui_sub '软件源的文件显示还没生效，多半是这台服务器的时间慢了。'
             ui_sub '先用 date 查看时间，校准后重新运行安装。已有配置不受影响。'
+        elif [ -n "$errors" ]; then
+            ui_sub "软件源的文件已过期：$(install_caddy_host "$errors")"
+            ui_sub '先用 date 查看时间；时间不对就校准后重新运行安装。'
+            ui_sub '时间没错，就是系统版本停止维护了，请更换软件源或升级系统。'
+            ui_sub '已有配置不受影响。'
         else
             ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
         fi
         return 1
     }
+    # install_caddy_host <报错>：取第一个网址里的主机名，不带账号密码
+    install_caddy_host() {
+        local host
+        host=$(grep -oE "https?://[^][:space:]/'\"”]+" <<< "$1" | head -n 1)
+        host=${host#*://}
+        printf '%s' "${host##*@}"
+    }
     # install_caddy_apt <参数…>：运行 apt-get；报错照常显示，另存一份用来判断原因
+    # 只认得中文和英文的报错，系统是其它语言时让 apt 输出英文
     install_caddy_apt() {
-        local rc
-        { sudo apt-get "$@" 2>&1 1>&3 3>&- | tee -- "$work/apt.err" >&2; rc=${PIPESTATUS[0]}; } 3>&1
+        local rc english=(env LC_ALL=C)
+        case "${LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in zh*) english=() ;; esac
+        { sudo "${english[@]}" apt-get "$@" 2>&1 1>&3 3>&- | tee -- "$work/apt.err" >&2; rc=${PIPESTATUS[0]}; } 3>&1
         return "$rc"
     }
     echo "开始安装 Caddy..."
