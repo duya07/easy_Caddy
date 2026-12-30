@@ -401,6 +401,8 @@ def install_missing_packages(c):
     retry = '  网络正常后重新运行安装即可，不会影响已有配置。\n'
     advice = ('  软件源里找不到需要的文件：{}\n  常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。\n'
               '  请换成可用的软件源，或升级系统后再安装。已有配置不受影响。\n')
+    clock = ('  软件源的文件显示还没生效，多半是这台服务器的时间慢了。\n'
+             '  先用 date 查看时间，校准后重新运行安装。已有配置不受影响。\n')
     for error, host in [
             ('E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/j/jq/jq_1.6_amd64.deb  404  Not Found [IP: 192.0.2.1 80]', 'deb.debian.org'),
             ('E: Failed to fetch https://user:secret@mirror.example.com:8443/debian/pool/x.deb  404  Not Found', 'mirror.example.com:8443'),
@@ -411,10 +413,15 @@ def install_missing_packages(c):
             ('W: Failed to fetch http://first.example.com/InRelease  Temporary failure resolving\nE: Failed to fetch http://second.example.com/x.deb  404  Not Found', 'second.example.com'),
             ('E: Failed to fetch http://deb.debian.org/debian/dists/bullseye/InRelease  Temporary failure resolving', ''),
             ('E: Failed to fetch http://deb.debian.org/debian/pool/x_404.deb  Could not connect', ''),
-            # A wrong clock, and a warning about some other source, are not the reason either.
-            ('E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).', ''),
+            # A wrong clock has its own advice; a warning about some other source is not the reason.
+            ('E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).', clock),
+            ('\x1b[1;31mE: \x1b[0mRelease file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).\x1b[0m', clock),
+            # Correcting the clock does not bring back missing files, so the dead source is named first.
+            ('E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).\n'
+             "E: The repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.", 'old.example.com'),
+            ('W: Release file for http://other.example.com/InRelease is not valid yet (invalid for another 3h).\nE: Unable to correct problems, you have held broken packages.', ''),
             # apt's own Chinese wording: "not valid yet" also says expired, only the part in brackets differs.
-            ('E: http://deb.debian.org/debian/dists/trixie/InRelease 的 Release 文件已经过期(已经过期了 2小时 59分 50秒)。该仓库的更新将不会应用。', ''),
+            ('E: http://deb.debian.org/debian/dists/trixie/InRelease 的 Release 文件已经过期(已经过期了 2小时 59分 50秒)。该仓库的更新将不会应用。', clock),
             ('E: http://old.example.com/debian/dists/buster/InRelease 的 Release 文件已经过期(自 9天 0小时 0分 0秒 起处于无效状态)。该仓库的更新将不会应用。', 'old.example.com'),
             # APT::Color puts escape codes before and after "E: ".
             ("\x1b[1;31mE: \x1b[0mThe repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.\x1b[0m", 'old.example.com'),
@@ -429,7 +436,9 @@ def install_missing_packages(c):
             p = c.cli('install')
             check(p.returncode == 1 and '! 安装没有完成：' in p.stdout and 'normal output' in p.stdout, step, p)
             check(error in p.stderr and 'secret' not in p.stdout, 'the original error stays visible', p)
-            check((advice.format(host) if host else retry) in p.stdout and (retry in p.stdout) == (not host), step, error, p)
+            expected = clock if host == clock else advice.format(host) if host else retry
+            shown = [x for x in [retry, clock, '软件源里找不到需要的文件'] if x in p.stdout]
+            check(expected in p.stdout and len(shown) == 1, step, error, p)
     # An earlier warning must not explain a later, unrelated failure.
     c.tool('apt-get', 'echo "W: http://old.example.com/x  404  Not Found" >&2')
     c.env['FAULT'] = 'key-download'

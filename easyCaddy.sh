@@ -69,19 +69,23 @@ function install_caddy() (
     local work
     # install_caddy_failed <哪一步> [apt]：第二个参数为 apt 时，从 apt 的报错判断是不是软件源的问题
     install_caddy_failed() {
-        local missing=''
+        local errors='' missing early='not valid yet|已经过期了'
         ui_warn "安装没有完成：$1。"
         # 去掉颜色码后只看 E: 开头的错误行。文件 404，或仓库没有 / 已过期的 Release 文件：重试没有用
-        # “not valid yet”是本机时间不对，不算；apt 的中文译文把它写成“已经过期(已经过期了 …)”，真过期是“已经过期(自 … 起处于无效状态)”
+        # “not valid yet”是本机时间慢了；apt 的中文译文把它写成“已经过期(已经过期了 …)”，真过期是“已经过期(自 … 起处于无效状态)”
         [ "${2:-}" != apt ] ||
-            missing=$(sed 's/\x1b\[[0-9;]*m//g' -- "$work/apt.err" 2>/dev/null |
-                grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))' | grep -m1 -vE 'not valid yet|已经过期了')
+            errors=$(sed 's/\x1b\[[0-9;]*m//g' -- "$work/apt.err" 2>/dev/null |
+                grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))')
+        missing=$(grep -m1 -vE "$early" <<< "$errors")
         if [ -n "$missing" ]; then
             missing=$(grep -oE "https?://[^][:space:]/'\"”]+" <<< "$missing" | head -n 1)
             missing=${missing#*://}
             ui_sub "软件源里找不到需要的文件：${missing##*@}"
             ui_sub '常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。'
             ui_sub '请换成可用的软件源，或升级系统后再安装。已有配置不受影响。'
+        elif grep -qE "$early" <<< "$errors"; then
+            ui_sub '软件源的文件显示还没生效，多半是这台服务器的时间慢了。'
+            ui_sub '先用 date 查看时间，校准后重新运行安装。已有配置不受影响。'
         else
             ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
         fi
