@@ -71,9 +71,11 @@ function install_caddy() (
     install_caddy_failed() {
         local missing=''
         ui_warn "安装没有完成：$1。"
-        # 只看 E: 开头的错误行。文件 404，或仓库没有 / 已过期的 Release 文件：重试没有用；“尚未生效”是本机时间不对，不算
+        # 去掉颜色码后只看 E: 开头的错误行。文件 404，或仓库没有 / 已过期的 Release 文件：重试没有用
+        # “not valid yet”是本机时间不对，不算；apt 的中文译文把它写成“已经过期(已经过期了 …)”，真过期是“已经过期(自 … 起处于无效状态)”
         [ "${2:-}" != apt ] ||
-            missing=$(grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))' -- "$work/apt.err" 2>/dev/null | grep -m1 -vE 'not valid yet|尚未生效')
+            missing=$(sed 's/\x1b\[[0-9;]*m//g' -- "$work/apt.err" 2>/dev/null |
+                grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))' | grep -m1 -vE 'not valid yet|已经过期了')
         if [ -n "$missing" ]; then
             missing=$(grep -oE "https?://[^][:space:]/'\"”]+" <<< "$missing" | head -n 1)
             missing=${missing#*://}

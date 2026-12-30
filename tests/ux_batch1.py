@@ -413,6 +413,14 @@ def install_missing_packages(c):
             ('E: Failed to fetch http://deb.debian.org/debian/pool/x_404.deb  Could not connect', ''),
             # A wrong clock, and a warning about some other source, are not the reason either.
             ('E: Release file for http://deb.debian.org/debian/dists/trixie/InRelease is not valid yet (invalid for another 3h).', ''),
+            # apt's own Chinese wording: "not valid yet" also says expired, only the part in brackets differs.
+            ('E: http://deb.debian.org/debian/dists/trixie/InRelease 的 Release 文件已经过期(已经过期了 2小时 59分 50秒)。该仓库的更新将不会应用。', ''),
+            ('E: http://old.example.com/debian/dists/buster/InRelease 的 Release 文件已经过期(自 9天 0小时 0分 0秒 起处于无效状态)。该仓库的更新将不会应用。', 'old.example.com'),
+            # APT::Color puts escape codes before and after "E: ".
+            ("\x1b[1;31mE: \x1b[0mThe repository 'http://old.example.com/ubuntu focal Release' does not have a Release file.\x1b[0m", 'old.example.com'),
+            ('\x1b[1;31mE: \x1b[0mFailed to fetch http://old.example.com/x.deb  404  Not Found\x1b[0m', 'old.example.com'),
+            ('\x1b[1;33mW: \x1b[0mFailed to fetch http://other.example.com/InRelease  404  Not Found\x1b[0m\n'
+             '\x1b[1;31mE: \x1b[0mFailed to fetch http://deb.debian.org/x.deb  Temporary failure resolving\x1b[0m', ''),
             ('W: Failed to fetch http://other.example.com/InRelease  404  Not Found\nE: Failed to fetch http://deb.debian.org/x.deb  Temporary failure resolving', ''),
             ('E: Unable to correct problems, you have held broken packages.', '')]:
         (c.root / 'apt.err').write_text(error + '\n')
