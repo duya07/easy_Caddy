@@ -19,26 +19,26 @@ from ux_batch2 import (HASH, LOCAL, PASSWORD, auth, auth_block, diff, doctor, ex
 
 
 # M: the main menu.
-LABELS = {1: '添加反向代理', 2: '查看反向代理', 3: '修改反向代理', 4: '删除反向代理', 5: '证书管理', 6: '服务状态', 7: '重启 Caddy',
-          8: '日志查看', 9: '手动编辑 Caddyfile', 10: '安装 Caddy', 11: '依赖检测与安装', 12: '日志轮转设置', 13: '检查 / 更新脚本',
-          14: '卸载 Caddy', 15: '依赖卸载', 16: '体检', 17: '备份与恢复', 18: '撤销上次改动', 19: '静态网站和跳转', 0: '退出'}
-GROUPS = ['反向代理', '证书', 'Caddy 服务', '检查与恢复', '安装与维护']
+LABELS = {1: '添加反向代理', 2: '管理站点', 3: '更换反代后端', 4: '删除反向代理', 5: '证书管理', 6: '服务状态', 7: '重启 Caddy',
+          8: '查看日志', 9: '编辑 Caddyfile', 10: '安装 Caddy', 11: '检查并安装依赖', 12: '设置日志轮转', 13: '检查并更新脚本',
+          14: '卸载 Caddy', 15: '卸载依赖', 16: '体检', 17: '备份与恢复', 18: '撤销上次改动', 19: '静态网站和跳转', 0: '退出'}
+GROUPS = ['站点', '证书', 'Caddy 服务', '检查与恢复', '安装与维护']
 RULE = '  ' + '─' * 42
-NARROW = '''  1 添加反向代理       2 查看反向代理
-  3 修改反向代理       4 删除反向代理
+NARROW = '''  1 添加反向代理       2 管理站点
+  3 更换反代后端       4 删除反向代理
  19 静态网站和跳转
 
   5 证书管理
 
   6 服务状态           7 重启 Caddy
-  8 日志查看           9 手动编辑 Caddyfile
+  8 查看日志           9 编辑 Caddyfile
 
  16 体检              17 备份与恢复
  18 撤销上次改动
 
- 10 安装 Caddy        11 依赖检测与安装
- 12 日志轮转设置      13 检查 / 更新脚本
- 14 卸载 Caddy        15 依赖卸载
+ 10 安装 Caddy        11 检查并安装依赖
+ 12 设置日志轮转      13 检查并更新脚本
+ 14 卸载 Caddy        15 卸载依赖
 
   0 退出
 '''
@@ -50,9 +50,9 @@ def numbered(text):
 
 
 def main_menu(c, width):
-    code, text = c.terminal(['/bin/bash', c.suite.script], [('请输入选项: ', '0\n')], size=(50, width))
+    code, text = c.terminal(['/bin/bash', c.suite.script], [('请选择：', '0\n')], size=(50, width))
     check(code == 0, text)
-    return text.split('  › 请输入选项')[0]
+    return text.split('  › 请选择')[0]
 
 
 def narrow_home(c):
@@ -62,7 +62,7 @@ def narrow_home(c):
     head, _, body = text.partition(RULE + '\n')
     check(body == NARROW + '\n', body)
     version = re.search(r"SCRIPT_VERSION='(.+)'", c.suite.script.read_text())[1]
-    check(head.lstrip('\n') == f'  Caddy ● 运行中   反代 1 个\n  脚本版本：{version}\n', head)
+    check(head.lstrip('\n') == f'  Caddy ● 运行中   反代 1   脚本版本：{version}\n', head)
     # A copy that is not ready yet is still reported.
     copying(c, 'alpha.test')
     check('证书副本：0/1' in main_menu(c, 44).partition(RULE)[0], 'certificate summary')
@@ -86,19 +86,19 @@ def home_piped(c):
     for value in ['', '44']:
         c.env['COLUMNS'] = value
         p = c.execute(['/bin/bash', c.suite.script], '0\n')
-        check(p.returncode == 0 and re.search(r'(?m)^ +1  添加反向代理', p.stdout) and re.search(r'(?m)^ +2  查看反向代理', p.stdout), p)
+        check(p.returncode == 0 and re.search(r'(?m)^ +1  添加反向代理', p.stdout) and re.search(r'(?m)^ +2  管理站点', p.stdout), p)
         check([x.strip() for x in p.stdout.split('\n') if x.strip() in GROUPS] == GROUPS, p.stdout)
 
 
 def home_numbers(c):
     # The numbers still open the same pages in the narrow layout.
     for number, title in [(7, '重启 Caddy'), (16, '体检'), (18, '撤销上次改动')]:
-        code, text = c.terminal(['/bin/bash', c.suite.script], [('请输入选项: ', f'{number}\n'), ('按回车返回', '\n'), ('请输入选项: ', '0\n')], size=(50, 44))
+        code, text = c.terminal(['/bin/bash', c.suite.script], [('请选择：', f'{number}\n'), ('按回车返回', '\n'), ('请选择：', '0\n')], size=(50, 44))
         check(code == 0 and f'\n  {title}\n  ───' in text, number, text)
 
 
 # J: ports that are in use on this server.
-HINT = '  本机正在使用的端口：\n'
+HINT = '  这台服务器上正在使用的端口：\n'
 ASK = '后端地址：'
 
 
@@ -160,14 +160,14 @@ def port_silent(c):
 def port_places(c):
     fake_ss(c)
     sockets(c, ('127.0.0.1:3000', 'node'))
-    steps = [('你的域名：', 'alpha.test\n'), (ASK, '\n'), (ASK, '18080\n'), ('回车=添加]：', 'n\n')]
+    steps = [('你的域名：', 'alpha.test\n'), (ASK, '\n'), (ASK, '18080\n'), ('回车添加，输入 n 取消：', 'n\n')]
     code, text = c.terminal_call('ui_measure; proxy_wizard any', steps, size=(50, 80))
-    check('按 http 处理\n' + HINT + '     3000  node\n  › ' + ASK in text and text.count(HINT) == 1, text)
+    check('没写协议时默认使用 HTTP。\n' + HINT + '     3000  node\n  › ' + ASK in text and text.count(HINT) == 1, text)
     # An empty answer is still refused: nothing is filled in.
     check('后端地址不能为空' in text and not c.registry.read_text(), text)
     c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
-    code, text = c.terminal_call('ui_measure; proxy_edit_domain alpha.test', [(ASK, '18081\n'), ('回车=修改]：', 'n\n')], size=(50, 80))
-    check('按 http 处理\n' + HINT + '     3000  node\n  › ' + ASK in text, text)
+    code, text = c.terminal_call('ui_measure; proxy_edit_domain alpha.test', [(ASK, '18081\n'), ('回车修改，输入 n 取消：', 'n\n')], size=(50, 80))
+    check('没写协议时默认使用 HTTP。\n' + HINT + '     3000  node\n  › ' + ASK in text, text)
 
 
 # N: "caddy fmt" and Windows line ends must not hide the generated certificate section.
@@ -425,7 +425,7 @@ def directory_refused(c):
         unchanged(c, before, path)
         if '\n' not in str(path):
             p = c.call('site_wizard static', f'alpha.test\n{path}\n')
-            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '将要生效' not in p.stdout, repr(path), p)
+            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '请核对以下内容' not in p.stdout, repr(path), p)
             unchanged(c, before, path)
 
 
@@ -528,7 +528,7 @@ def directory_notes(c):
     check(notes().count('→') == 3, 'at most three', notes())
     # They are part of what is confirmed, and do not stop it.
     p = c.call('site_wizard static', f'alpha.test\n{path}\ny\n')
-    check(p.returncode == 0 and p.stdout.index('将要生效') < p.stdout.index(OUTSIDE) < p.stdout.index('确认添加？') < p.stdout.index('✓ 静态网站已添加'), p)
+    check(p.returncode == 0 and p.stdout.index('请核对以下内容') < p.stdout.index(OUTSIDE) < p.stdout.index('回车添加，') < p.stdout.index('✓ 静态网站已添加'), p)
     # A search that does not finish says so.
     c.tool('timeout', 'case "$2" in find) printf "%s\\0" ' + shlex.quote(str(path / 'inside')) + '; exit 124;; esac; exec /usr/bin/timeout "$@"')
     check(notes() == NO_INDEX + UNFINISHED, notes())
@@ -551,7 +551,7 @@ def redirect_targets(c):
         unchanged(c, before, url)
         if '\n' not in url:
             p = c.call('site_wizard redirect', f'alpha.test\n{url}\n')
-            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '将要生效' not in p.stdout, repr(url), p)
+            check(p.returncode == 1 and '  ! ' + reason + '\n' in p.stdout and '请核对以下内容' not in p.stdout, repr(url), p)
             unchanged(c, before, url)
     p = c.call('site_wizard redirect', f'alpha.test\n{inject}\n')
     check('evil' not in c.config.read_text(), p)
@@ -615,7 +615,7 @@ def site_commands(c):
         check(p.returncode == 2 and '需要两个参数：<你的域名> <' + ('目录' if args[0] == 'static' else '网址') + '>。' in p.stderr, p)
     p = c.cli('static', 'x.test:80', one)
     check('顺序是：ecaddy static <你的域名> <目录>' in p.stderr, p)
-    for command, first in [('static', '用法：ecaddy static <你的域名> <目录>\n打开这个目录里的文件。已经添加过就更换目录。\n点开头的文件（如 .git、.env）不会公开；不显示文件列表。\n例：ecaddy static www.example.com /var/www/site\n'),
+    for command, first in [('static', '用法：ecaddy static <你的域名> <目录>\n打开这个目录里的文件。已经添加过就更换目录。\n不显示文件列表。隐藏文件（如 .env）不公开，/.well-known/ 下除外。\n例：ecaddy static www.example.com /var/www/site\n'),
                            ('redirect', '用法：ecaddy redirect <你的域名> <网址>\n访问这个域名时跳到别的网址。已经添加过就更换网址。\n网址只写到域名时，会保留访问的路径；写了路径，就都跳到那个地址。\n例：ecaddy redirect old.example.com https://new.example.com\n')]:
         check(c.cli(command, '-h').stdout == first, command)
     check('\n静态网站和跳转：\n  static <' in c.cli('-h').stdout, 'general help')
@@ -695,7 +695,7 @@ def site_delete(c):
     c.config.write_bytes(saved)
     check(c.cli('cert', 'renew', 'alpha.test', '--days', '30').returncode == 0, 'renew')
     p = c.cli('rm', 'alpha.test', '-y')
-    check(p.returncode == 0 and '以后再添加站点会直接沿用' in p.stdout and c.call('certificate_placeholder_domains').stdout == 'alpha.test\n' and 'renewal_window_ratio' in sections(c), p)
+    check(p.returncode == 0 and '以后再添加站点时会沿用' in p.stdout and c.call('certificate_placeholder_domains').stdout == 'alpha.test\n' and 'renewal_window_ratio' in sections(c), p)
     check('easy-caddy-site' not in c.config.read_text(), c.config.read_text())
     check(c.cli('static', 'alpha.test', path).returncode == 0, 'add again')
     p = c.cli('rm', 'alpha.test', '--delete-cert', '-y')
@@ -722,7 +722,7 @@ def everywhere(c):
     for name, word in [('static.test', '静态网站'), ('old.test', '跳转')]:
         before = exact(c)
         p = c.cli('cert', 'rm', name, '-y')
-        check(p.returncode == 1 and f'  ! {name} 还有{word}在使用这张证书。\n  只删证书的话，Caddy 会立刻为它重新申请。要不再使用这个域名，请把站点一起删除。\n' in p.stdout, p)
+        check(p.returncode == 1 and f'  ! {name} 还有{word}在使用这张证书。\n  只删证书，Caddy 会立即重新申请。一起删除会停用站点，手写配置也会删除，无法撤销。\n' in p.stdout, p)
         p = c.cli('cert', 'rm', name, stdin='n\n')
         check(p.returncode == 1 and '连同站点一起删除？[y/N]：' in p.stdout, p)
         unchanged(c, before)
@@ -741,7 +741,7 @@ def site_info(c):
     path = c.root / 'srv/site'
     c.certificate('static.test')
     p = c.cli('info', 'static.test')
-    check(p.returncode == 0 and re.sub(r'\d+ 天', 'N 天', p.stdout) == f'  类型  静态网站\n  目录  {path}\n  证书  有效，还剩 N 天\n  复制  未开启\n  密码  未设置\n', p)
+    check(p.returncode == 0 and re.sub(r'\d+ 天', 'N 天', p.stdout) == f'  类型  静态网站\n  目录  {path}\n  证书  有效，还剩 N 天\n  证书复制  未开启\n  访问密码  未设置\n', p)
     p = c.cli('info', 'old.test')
     check(p.returncode == 0 and p.stdout.startswith('  类型  跳转\n  网址  https://new.example.com\n  证书  正在等待签发\n') and '密码' not in p.stdout, p)
     path.rename(c.root / 'srv/moved')
@@ -758,12 +758,12 @@ def site_menus(c):
     path, other = web(c), web(c, 'other')
     c.certificate('alpha.test')
     page, back = '请选择：', '按回车返回'
-    steps = [('请输入选项: ', '19\n'), (MENU, 'a\n'), ('你的域名：', 'alpha.test\n'), ('目录：', f'{path}\n'), ('回车=添加]：', '\n'), (back, '\n'),
-             (MENU, 'b\n'), ('你的域名：', 'old.test\n'), ('网址：', 'https://new.example.com\n'), ('回车=添加]：', '\n'), ('请选择 > ', 'r\n'), (back, '\n'), (MENU, '9\n'), (back, '\n'),
-             (MENU, '1\n'), (page, '1\n'), ('目录：', f'{other}\n'), ('回车=修改]：', '\n'), (back, '\n'), (page, '2\n'), ('用户名：', 'me\n'), ('不显示）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n'), (back, '\n'), (page, '0\n'),
-             (MENU, '2\n'), (page, '1\n'), ('网址：', 'https://b.example.com/x\n'), ('回车=修改]：', '\n'), (back, '\n'), (page, '2\n'), ('续签 / 复制', ''), (page, '0\n')]
+    steps = [('请选择：', '19\n'), (MENU, 'a\n'), ('你的域名：', 'alpha.test\n'), ('目录：', f'{path}\n'), ('回车添加，输入 n 取消：', '\n'), (back, '\n'),
+             (MENU, 'b\n'), ('你的域名：', 'old.test\n'), ('网址：', 'https://new.example.com\n'), ('回车添加，输入 n 取消：', '\n'), ('请选择：', 'r\n'), (back, '\n'), (MENU, '9\n'), (back, '\n'),
+             (MENU, '1\n'), (page, '1\n'), ('目录：', f'{other}\n'), ('回车修改，输入 n 取消：', '\n'), (back, '\n'), (page, '2\n'), ('用户名：', 'me\n'), ('最多72字节）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n'), (back, '\n'), (page, '0\n'),
+             (MENU, '2\n'), (page, '1\n'), ('网址：', 'https://b.example.com/x\n'), ('回车修改，输入 n 取消：', '\n'), (back, '\n'), (page, '2\n'), ('续签 / 复制', ''), (page, '0\n')]
     # On a redirect's page there is no password entry, so 2 is the certificate page and 4 deletes.
-    steps = [x for x in steps if x != ('续签 / 复制', '')] + [(page, '4\n'), (page, '1\n'), (back, '\n'), (MENU, '0\n'), ('请输入选项: ', '0\n')]
+    steps = [x for x in steps if x != ('续签 / 复制', '')] + [(page, '4\n'), ('回车取消：', '1\n'), (back, '\n'), (MENU, '0\n'), ('请选择：', '0\n')]
     code, text = c.terminal(['/bin/bash', c.suite.script], steps, size=(60, 100), timeout=90)
     check(code == 0, text[-3000:])
     check('  静态网站和跳转\n' in text and '\n  还没有。\n\n    a  添加静态网站\n    b  添加跳转\n    0  返回\n  › ' + MENU in text, text[:3000])
@@ -797,9 +797,9 @@ def narrow_sites(c):
         code, text = c.terminal_call('ui_measure; ' + command, answer, size=(50, 44))
         # Only the fixture's own long paths may be cut, never shortened.
         check(all(columns(x) <= 44 or str(c.root) in x for x in text.split('\n')), command, text)
-    check('反代 1 个   网站 2 个\n' in main_menu(c, 44), 'status line')
+    check('反代 1   静态/跳转 2\n' in main_menu(c, 44), 'status line')
     text = main_menu(c, 80)
-    check('反代 1 个   网站 2 个   脚本版本：' in text and '19  静态网站和跳转      打开目录里的文件 / 跳到别的网址\n' in text, text)
+    check('反代 1   静态/跳转 2   脚本版本：' in text and '19  静态网站和跳转      打开目录里的文件 / 跳到别的网址\n' in text, text)
 
 
 # Password, health check, backup.
@@ -807,7 +807,7 @@ def static_password(c):
     path = web(c)
     check(c.cli('static', 'alpha.test', path).returncode == 0, 'add')
     p = auth(c, '--user', 'me')
-    check(p.returncode == 0 and '密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout and '静态网站  ' + str(path) + '  需要密码\n' in c.cli('ls').stdout, p)
+    check(p.returncode == 0 and '访问密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout and '静态网站  ' + str(path) + '  需要密码\n' in c.cli('ls').stdout, p)
     secret = re.search(r'(?s)    # easy-caddy-auth-begin.*?auth-end alpha.test\n', c.config.read_text())[0]
     check(c.cli('static', 'alpha.test', web(c, 'two')).returncode == 0 and secret in c.config.read_text(), 'kept')
     p = auth(c, '--off', stdin='')
@@ -858,7 +858,7 @@ def site_restore(c):
     saved = c.config.read_bytes()
     c.config.write_text('x.test {\n    respond "x"\n}\n')
     p = restore(c, output)
-    check(p.returncode == 0 and '  反代：1 个\n  静态网站和跳转：2 个\n  不含网站文件，请自己备份目录。\n' in p.stdout and '  ✓ 已恢复 1 个反代、2 个静态网站和跳转。\n' in p.stdout and c.config.read_bytes() == saved, p)
+    check(p.returncode == 0 and '  反代：1 个\n  静态网站和跳转：2 个\n  备份不含网站文件，请另行恢复网站目录。\n' in p.stdout and '  ✓ 已恢复 1 个反代、2 个静态网站和跳转。\n' in p.stdout and c.config.read_bytes() == saved, p)
     # Only a missing certificate of a static site is left to report.
     for name in ['proxy.test', 'old.test']:
         c.certificate(name)
@@ -927,7 +927,7 @@ def adopt_forms(c):
             p = c.cli('adopt', 'alpha.test', stdin='\n')
             check(p.returncode == 0 and f'  接管后，可以用脚本改后端、设密码、删除这个站点。\n  alpha.test  →  {address}\n' in p.stdout and '  ✓ 已接管：alpha.test\n' in p.stdout, old, p)
             if new:
-                check(f'  会改这一行：\n    - reverse_proxy {old}\n    + reverse_proxy {new}\n  其它内容不动。\n' in p.stdout and 'Caddyfile 不用改' not in p.stdout, p)
+                check(f'  会改这一行：\n    - reverse_proxy {old}\n    + reverse_proxy {new}\n  其他内容不动。\n' in p.stdout and 'Caddyfile 不用改' not in p.stdout, p)
             else:
                 check('  Caddyfile 不用改。\n' in p.stdout and '会改这一行' not in p.stdout, p)
             wanted = saved.replace(b'reverse_proxy ' + old.encode(), b'reverse_proxy ' + (new or old).encode())
@@ -966,7 +966,7 @@ def adopted_is_managed(c):
 
 REASONS = {
     'many': '一个站点写了多个域名', 'address': '地址里带端口、路径或通配符', 'import': '里面用了 import', 'several': '有不止一个反代，或反代写在 handle 里',
-    'extra': '反代带有额外设置', 'other': '后端是其它地址，接管会改变发给它的 Host', 'odd': '写法太特殊，脚本认不出来'}
+    'extra': '反代带有额外设置', 'other': '后端是其他地址，接管会改变发给它的 Host', 'odd': '写法太特殊，脚本认不出来'}
 ONE = '    reverse_proxy localhost:3000\n'
 REFUSED = [('alpha.test, www.alpha.test', ONE, 'many'), ('alpha.test www.alpha.test', ONE, 'many'), ('alpha.test:8443', ONE, 'address'), ('*.alpha.test', ONE, 'address'), (':8080', ONE, 'address'),
            ('alpha.test', '    import common\n' + ONE, 'import'), ('alpha.test', '    import common\n', 'import'), ('alpha.test', '    handle {\n        import common\n    }\n' + ONE, 'import'),
@@ -1050,7 +1050,7 @@ def adopt_menus(c):
     handwritten(c, ONE)
     c.config.write_text(c.config.read_text() + 'two.test {\n' + ONE + ONE + '}\n')
     ask, plain, pick, back = '编号管理，m 接管手写站点，回车返回：', '输入编号管理，回车返回：', '输入编号接管，回车返回：', '按回车返回'
-    code, text = c.terminal_call('UI_MENU=1; proxy_browse_menu', [(ask, 'M\n'), (pick, '2\n'), (back, '\n'), (pick, '1\n'), ('回车=接管]：', '\n'), (back, '\n'), (back, '\n'), (ask, '2\n'), ('请选择：', '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
+    code, text = c.terminal_call('UI_MENU=1; proxy_browse_menu', [(ask, 'M\n'), (pick, '2\n'), (back, '\n'), (pick, '1\n'), ('回车接管，输入 n 取消：', '\n'), (back, '\n'), (back, '\n'), (ask, '2\n'), ('请选择：', '0\n'), (ask, '\n')], size=(60, 100), timeout=60)
     check(code == 0 and '请输入 1-1 之间的编号。' in text and '✓ 已接管：alpha.test\n  改错了可以撤销：ecaddy undo\n' in text and '1  更换后端' in text, text)
     check('没有可以接管的手写站点。\n\n  不能接管（1 个）' in text, text)
     # Without any handwritten proxy the prompt is the old one; without any managed one m still works.
@@ -1138,7 +1138,7 @@ def delete_warning(c):
         c.registry.write_text(f'alpha.test -> {address}\n' if address else '')
         before = exact(c)
         p = c.cli('rm', 'alpha.test', stdin='0\n')
-        check(p.returncode == 1 and p.stdout.count(WARNING) == warned and (not warned or p.stdout.index(WARNING) < p.stdout.index('  请选择' if '  请选择' in p.stdout else '请选择')), kind, body, p)
+        check(p.returncode == 1 and p.stdout.count(WARNING) == warned and (not warned or p.stdout.index(WARNING) < p.stdout.index('选 1 或 2 立即删除')), kind, body, p)
         unchanged(c, before)
         p = c.cli('rm', 'alpha.test', '-y')
         check(p.returncode == 0 and p.stdout.count(WARNING) == warned and 'alpha.test' not in c.config.read_text(), kind, body, p)

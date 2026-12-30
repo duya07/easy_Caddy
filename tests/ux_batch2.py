@@ -70,7 +70,7 @@ def edit_missing_site(c):
     # From the menu the note comes before the question, and the old backend may be entered again.
     c.config.write_bytes(kept)
     p = c.call('proxy_edit_domain alpha.test', '18090\ny\n')
-    check(p.returncode == 0 and 0 < p.stdout.find(ADD_AGAIN) < p.stdout.find('确认修改？'), p)
+    check(p.returncode == 0 and 0 < p.stdout.find(ADD_AGAIN) < p.stdout.find('回车修改，'), p)
     check(b'alpha.test {\n    reverse_proxy http://127.0.0.1:18090\n}\n' in c.config.read_bytes(), 'site added again')
     p = c.cli('edit', 'alpha.test', '18091')
     check(p.returncode == 0 and ADD_AGAIN not in p.stdout, p)
@@ -92,9 +92,9 @@ def narrow_listing(c):
     c.registry.write_text('alpha.test -> http://192.0.2.10:18080\nbeta.test -> http://127.0.0.1:18080\n')
     c.tool('curl', 'exit 0')
     plain = c.call('proxy_print_registry_table yes').stdout
-    check('       → http://192.0.2.10:18080  其它地址 · HTTP  ● 可达\n' in plain, 'pipe output is unchanged', plain)
+    check('       → http://192.0.2.10:18080  其他地址 · HTTP  ● 可达\n' in plain, 'pipe output is unchanged', plain)
     rc, text = c.terminal_call('ui_measure; proxy_print_registry_table yes', size=(24, 44))
-    check(rc == 0 and '       → http://192.0.2.10:18080\n       其它地址 · HTTP  ● 可达\n' in text, text)
+    check(rc == 0 and '       → http://192.0.2.10:18080\n       其他地址 · HTTP  ● 可达\n' in text, text)
     check(all(columns(x) <= 44 for x in text.split('\n')), text)
     rc, text = c.terminal_call('ui_measure; proxy_print_registry_table yes', size=(24, 80))
     check(rc == 0 and text == plain, text)
@@ -221,7 +221,7 @@ def auth_round_trip(c):
 def auth_input_rules(c):
     text = site(c, proxy(LOCAL))
     for secret, message in [('short77', '密码太短，至少 8 位。'), ('', '密码太短，至少 8 位。'), ('密码密码密码密', '密码太短，至少 8 位。'),
-                            ('x' * 73, '密码太长，请缩短一些。'), ('密' * 25, '密码太长，请缩短一些。'),
+                            ('x' * 73, '密码超过 72 字节，请缩短。'), ('密' * 25, '密码超过 72 字节，请缩短。'),
                             ('with\ttab-inside', '密码里有不能识别的字符。'), ('windows-line\r', '密码里有不能识别的字符。')]:
         for locale in ['C.UTF-8', 'C']:
             c.env['LC_ALL'] = locale
@@ -253,8 +253,8 @@ def auth_prompts(c):
     again = '再输一遍：'
     code, out = c.terminal([*['/bin/bash', c.suite.script], 'auth', 'alpha.test'], [
         ('用户名：', 'a b\n'), ('最多 32 位。', ''), ('用户名：', 'import\n'), ('请换一个。', ''), ('用户名：', ' me \n'),
-        ('密码（至少 8 位，输入时不显示）：', 'short\n'), ('密码太短', ''), ('不显示）：', PASSWORD + '\n'), (again, 'different-one\n'),
-        ('两次输入不一样，请重新输入。', ''), ('不显示）：', PASSWORD + '\n'), (again, PASSWORD + '\n')])
+        ('密码（不显示，至少8位，最多72字节）：', 'short\n'), ('密码太短', ''), ('最多72字节）：', PASSWORD + '\n'), (again, 'different-one\n'),
+        ('两次输入不一样，请重新输入。', ''), ('最多72字节）：', PASSWORD + '\n'), (again, PASSWORD + '\n')])
     check(code == 0 and SET in out and 'short' not in out and 'different-one' not in out and 'dor &' not in out, out)
     check('  打开这个网站时，要先输入用户名和密码。\n  手机 App 或 API 直接访问的网站不适合用，它们可能会连不上。\n' in out, out)
     first = c.config.read_text()
@@ -262,14 +262,14 @@ def auth_prompts(c):
     # Already set: change it (same user name) or take it away; leaving changes nothing.
     command = ['/bin/bash', c.suite.script, 'auth', 'alpha.test']
     code, out = c.terminal(command, [('请选择：', '0\n')])
-    check(code == 0 and re.search('1  换一个密码\n    2  取消密码\n    0  返回\n', out) and c.config.read_text() == first, out)
-    code, out = c.terminal(command, [('请选择：', '1\n'), ('不显示）：', PASSWORD + '\n'), (again, PASSWORD + '\n')])
+    check(code == 0 and re.search('1  换一个密码\n    2  取消访问密码，允许直接访问\n    0  返回\n', out) and c.config.read_text() == first, out)
+    code, out = c.terminal(command, [('请选择：', '1\n'), ('最多72字节）：', PASSWORD + '\n'), (again, PASSWORD + '\n')])
     check(code == 0 and '用户名：' not in out and '        me $2a$' in c.config.read_text() and c.config.read_text() != first, out)
     code, out = c.terminal(command, [('请选择：', '2\n')])
     check(code == 0 and OFF in out and c.config.read_text() == text, out)
     # End of input at any question cancels.
-    for steps in [[('用户名：', '\x04')], [('用户名：', 'me\n'), ('不显示）：', '\x04')],
-                  [('用户名：', 'me\n'), ('不显示）：', PASSWORD + '\n'), (again, '\x04')]]:
+    for steps in [[('用户名：', '\x04')], [('用户名：', 'me\n'), ('最多72字节）：', '\x04')],
+                  [('用户名：', 'me\n'), ('最多72字节）：', PASSWORD + '\n'), (again, '\x04')]]:
         code, out = c.terminal(command, steps)
         check(code == 1 and '已取消' in out and c.config.read_text() == text, steps, out)
 
@@ -278,10 +278,10 @@ def auth_typed_early(c):
     """Typing or pasting the moment a prompt appears, before read has started, must not show either."""
     text = site(c, proxy(LOCAL))
     slow = 'read() { [ "$1" != -rs ] || sleep .5; builtin read "$@"; }; '
-    first, second = ('不显示）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n')
+    first, second = ('最多72字节）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n')
     echo = '; code=$?; stty -a | grep -Eo -- "-?echo\\b"; exit "$code"'
     for steps, code in [([first, second], 0), ([first, ('再输一遍：', 'other-one\n'), first, second], 0),
-                        ([first, ('再输一遍：', '\x04')], 1), ([('不显示）：', '\x04')], 1)]:
+                        ([first, ('再输一遍：', '\x04')], 1), ([('最多72字节）：', '\x04')], 1)]:
         c.config.write_text(text)
         result, out = c.terminal_call(slow + 'proxy_auth_set alpha.test me' + echo, steps)
         check(result == code and (SET in out) == (code == 0), out)
@@ -292,11 +292,11 @@ def auth_typed_early(c):
 def auth_interrupt(c):
     """Ctrl-C on a controlling terminal: nothing changes and typing is visible again."""
     text = site(c, proxy(LOCAL))
-    for stop_at in ['不显示）：', '再输一遍：']:
+    for stop_at in ['最多72字节）：', '再输一遍：']:
         master, slave = pty.openpty()
         proc = subprocess.Popen(['/bin/bash', str(c.suite.script), 'auth', 'alpha.test'], stdin=slave, stdout=slave, stderr=slave, env=c.env,
                                 start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
-        raw, steps, deadline, hidden = b'', [('用户名：', b'me\n'), ('不显示）：', PASSWORD.encode() + b'\n'), ('再输一遍：', b'')], time.monotonic() + 30, None
+        raw, steps, deadline, hidden = b'', [('用户名：', b'me\n'), ('最多72字节）：', PASSWORD.encode() + b'\n'), ('再输一遍：', b'')], time.monotonic() + 30, None
         while time.monotonic() < deadline and (proc.poll() is None or select.select([master], [], [], .1)[0]):
             if select.select([master], [], [], .1)[0]:
                 raw += os.read(master, 65536)
@@ -329,7 +329,7 @@ def auth_no_leak(c):
     p = auth(c, '--user', 'me')
     check(p.returncode == 0, p)
     code, out = c.terminal(['/bin/bash', c.suite.script, 'auth', 'alpha.test'], [
-        ('请选择：', '1\n'), ('不显示）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n')])
+        ('请选择：', '1\n'), ('最多72字节）：', PASSWORD + '\n'), ('再输一遍：', PASSWORD + '\n')])
     check(code == 0 and SET in out, out)
     # A failing validation: Caddy quotes the configuration, hash included.
     c.config.write_text(c.config.read_text().replace('respond "after"', 'nosuch'))
@@ -364,11 +364,11 @@ def auth_old_directive(c):
            'exec "' + str(c.suite.caddy) + '" "$@"')
     p = auth(c, '--user', 'me')
     check(p.returncode == 0 and '    basicauth {\n' in c.config.read_text() and 'basic_auth' not in c.config.read_text(), p)
-    check('  密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout, 'recognised')
+    check('  访问密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout, 'recognised')
 
 
 def auth_segment_checks(c):
-    good, unreadable, by_hand = auth_block(), '  密码  读不到，请检查 Caddyfile\n', '  密码  已设置（手写）\n'
+    good, unreadable, by_hand = auth_block(), '  访问密码  读不到，请检查 Caddyfile\n', '  访问密码  已设置（手写）\n'
     begin, end = '    # easy-caddy-auth-begin alpha.test\n', '    # easy-caddy-auth-end alpha.test\n'
     for body, shown in [(good.replace(end, ''), unreadable), (good.replace(begin, ''), unreadable), (good + good, unreadable),
                         (end + begin, unreadable), (auth_block('other.test'), unreadable), (begin + end, unreadable),
@@ -385,25 +385,25 @@ def auth_segment_checks(c):
                 check('  ! 这个网站里已经有手写的登录设置，脚本不会改它。\n  请用 ecaddy caddyfile 修改。\n' in p.stdout, p)
         check(shown in c.cli('info', 'alpha.test').stdout and '未设置' not in c.cli('info', 'alpha.test').stdout, body)
         listing = c.cli('ls').stdout
-        check(('  需要密码\n' if shown == by_hand else '密码  读不到，请检查 Caddyfile\n') in listing, listing)
+        check(('  需要密码\n' if shown == by_hand else '       密码  读不到，请检查 Caddyfile\n') in listing, listing)
     # caddy fmt keeps the segment usable.
     site(c, good + proxy(LOCAL))
     check(c.execute([c.suite.caddy, 'fmt', '--overwrite', c.config]).returncode == 0, 'fmt')
-    check('  密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout and auth(c, '--off').returncode == 0, 'after fmt')
+    check('  访问密码  已设置，用户名 me\n' in c.cli('info', 'alpha.test').stdout and auth(c, '--off').returncode == 0, 'after fmt')
     check('auth' not in c.config.read_text(), c.config.read_text())
 
 
 def auth_shown(c):
     site(c, proxy(LOCAL))
-    check('  密码  未设置\n' in c.cli('info', 'alpha.test').stdout and '需要密码' not in c.cli('ls').stdout, 'not set')
+    check('  访问密码  未设置\n' in c.cli('info', 'alpha.test').stdout and '需要密码' not in c.cli('ls').stdout, 'not set')
     site(c, auth_block() + proxy('http://192.0.2.10:18080'), 'http://192.0.2.10:18080')
-    check('       → http://192.0.2.10:18080  其它地址 · HTTP  ● 可达  需要密码\n' in c.cli('ls').stdout, c.cli('ls').stdout)
+    check('       → http://192.0.2.10:18080  其他地址 · HTTP  ● 可达  需要密码\n' in c.cli('ls').stdout, c.cli('ls').stdout)
     code, text = c.terminal(['/bin/bash', c.suite.script, 'ls'], size=(24, 44))
-    check('       其它地址 · HTTP  ● 可达  需要密码\n' in text and all(columns(x) <= 44 for x in text.split('\n')), text)
+    check('       其他地址 · HTTP  ● 可达  需要密码\n' in text and all(columns(x) <= 44 for x in text.split('\n')), text)
     code, text = c.terminal(['/bin/bash', c.suite.script], [
-        ('请输入选项: ', '2\n'), ('回车返回：', '1\n'), ('请选择：', '2\n'), ('取消密码', ''), ('请选择：', '0\n'), ('请选择：', '2\n'), ('请选择：', '2\n'),
-        ('按回车返回', '\n'), ('未设置', ''), ('请选择：', '0\n'), ('回车返回：', '\n'), ('请输入选项: ', '0\n')], size=(24, 44))
-    check(code == 0 and '  密码  已设置，用户名 me\n' in text and re.search('    2  访问密码 +已设置\n    3  证书设置 +续签 / 复制\n    4  查看日志\n    5  删除站点\n    0  返回\n', text), text)
+        ('请选择：', '2\n'), ('回车返回：', '1\n'), ('请选择：', '2\n'), ('取消访问密码', ''), ('请选择：', '0\n'), ('请选择：', '2\n'), ('请选择：', '2\n'),
+        ('按回车返回', '\n'), ('未设置', ''), ('请选择：', '0\n'), ('回车返回：', '\n'), ('请选择：', '0\n')], size=(24, 44))
+    check(code == 0 and '  访问密码  已设置，用户名 me\n' in text and re.search('    2  访问密码 +已设置\n    3  证书设置 +续签 / 复制\n    4  查看日志\n    5  删除站点\n    0  返回\n', text), text)
     check('auth' not in c.config.read_text(), 'taken away from the page')
 
 
@@ -765,7 +765,7 @@ def undo_round_trips(c):
             p = c.cli('undo', '-y')
             check(p.returncode == 0 and '已撤销：取消 alpha.test 的访问密码' in p.stdout and both(c) == first, p)
             check(c.cli('auth', 'alpha.test', '--off').returncode == 0 and c.cli(*args, stdin=PASSWORD).returncode == 0, 'again')
-        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('确认撤销？[Y/n，回车=撤销]：', '\n')], size=(24, 100))
+        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('回车撤销，输入 n 取消：', '\n')], size=(24, 100))
         check(code == 0 and '  将撤销：' + action + '（0 分钟前）\n' in out and '  ✓ 已撤销：' + action + '\n' in out, args, out)
         check(both(c) == before and not record.exists(), 'byte for byte, once', args)
         p = c.cli('undo', '-y')
@@ -784,7 +784,7 @@ def undo_asks_first(c):
     check(p.returncode == 2 and '-y' in p.stderr and both(c) == before, p)
     check(c.cli('undo', 'extra', '-y').returncode == 2, 'no arguments')
     for answer in ['n\n', '\x04']:
-        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('确认撤销？', answer)])
+        code, out = c.terminal(['/bin/bash', c.suite.script, 'undo'], [('回车撤销，输入 n 取消：', answer)])
         check(code == 1 and '已取消' in out and both(c) == before, out)
     p = menu(c, '18\n\n0\n')
     check('✓ 已撤销：添加 alpha.test' in p.stdout and both(c) != before, p)
@@ -884,7 +884,7 @@ def undo_locking(c):
 
 
 # G: backup and restore. Every refusal and every failure must leave the files exactly as they were.
-BROKEN = '! 这份备份不完整或被改过，没有恢复。'
+BROKEN = '! 备份内容或文件权限未通过检查，没有恢复。'
 ROLLED_BACK = '! 恢复没有成功，已经退回原来的配置。'
 LOCKS = ['config/Caddyfile.easy-caddy.lock', 'state/automation.lock', 'state/sync.lock']
 
@@ -1290,11 +1290,11 @@ def restore_prompts(c):
     check(p.returncode == 2 and '-y' in p.stderr and exact(c) == before, p)
     argv = ['/bin/bash', c.suite.script, 'restore', output]
     for answer in ['\n', 'n\n', '\x04']:
-        code, out = c.terminal(argv, [('确认恢复？[y/N]：', answer)], size=(40, 200))
+        code, out = c.terminal(argv, [('确认恢复？[y/N，回车取消]：', answer)], size=(40, 200))
         check(code == 1 and '已取消' in out and exact(c) == before and backups(c) == [output], out)
-    check(re.search(r'  备份时间：\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\n  反代：1 个\n  ! 会替换现在的 Caddyfile、反代登记、续签和复制设置\n'
+    check(re.search(r'  备份时间：\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\n  反代：1 个\n  ! 请只恢复自己保存的备份。\n    将覆盖 Caddyfile 和反代登记，\n    续签和复制设置也会被替换。\n'
                     r'  现在的配置会先备份到 ' + re.escape(str(c.root / 'home')) + r'/easy-caddy-backup-\d{8}-\d{6}\.tar\.gz\n', out), out)
-    code, out = c.terminal(argv, [('确认恢复？[y/N]：', 'y\n')], size=(40, 44))
+    code, out = c.terminal(argv, [('确认恢复？[y/N，回车取消]：', 'y\n')], size=(40, 44))
     check(code == 0 and '✓ 已恢复 1 个反代。' in out and '没有证书的域名会自动重新申请' in out and exact(c) != before, out)
     check('Caddy 没有在运行' not in out, out)
     # Stopped Caddy stays stopped.
@@ -1313,7 +1313,7 @@ def backup_menu(c):
     installed_state(c)
     p = menu(c, '17\n1\n2\n\n0\n0\n')
     made = backups(c)
-    check(len(made) == 1 and '  ✓ 已备份：' + str(made[0]) + '\n  不含证书；备份里可能有密码或私钥，不要发给别人。\n' in p.stdout, p)
+    check(len(made) == 1 and '  ✓ 已备份：' + str(made[0]) + '\n  备份不含 Caddy 证书库。\n  备份里可能有密码或私钥，请勿外传。\n' in p.stdout, p)
     check(re.search(r'\n    1  立即备份\n    2  从备份恢复\n    0  返回\n', p.stdout) and '    1  ' + made[0].name + '\n' in p.stdout, p)
     # Newest first, ten at most, other files not offered.
     for number in range(12):
@@ -1471,8 +1471,8 @@ def restore_leaves_no_root_logs(c):
 
 
 # F: the health check. A wrong alarm is worse than an admitted gap, and nothing may be written.
-LAST = '  — 没有检查：外网能不能连进来（云厂商安全组、域名指向哪里），这台服务器自己判断不了。\n\n  '
-FINE = LAST + '没有发现问题。\n'
+LAST = '  — 没有检查：能否从外网访问这台服务器。\n    请用手机流量打开网站。如果打不开，\n    请核对域名指向和云服务商的安全组。\n\n  '
+FINE = LAST + '已检查的项目中没有发现问题。\n'
 WRITERS = ['mv', 'cp', 'rm', 'rmdir', 'mkdir', 'mktemp', 'touch', 'tee', 'ln', 'install', 'chmod', 'chown', 'dd', 'truncate', 'flock', 'sudo']
 
 
@@ -1523,7 +1523,7 @@ def doctor(c, code, *lines, absent=()):
     for line in absent:
         check(line not in p.stdout, 'must not appear', line, p.stdout)
     count = p.stdout.count('  ! ')
-    check(p.stdout.endswith(LAST + (f'发现 {count} 个问题。\n' if count else '没有发现问题。\n')) and (code == 1) == (count > 0), p.stdout)
+    check(p.stdout.endswith(LAST + (f'发现 {count} 个问题。\n' if count else '已检查的项目中没有发现问题。\n')) and (code == 1) == (count > 0), p.stdout)
     check(p.stdout.count('  处理：') == count, 'every problem says what to do', p.stdout)
     return p.stdout
 
@@ -1581,7 +1581,7 @@ def doctor_service_and_config(c):
     c.config.write_text(good)
     without_caddy(c)
     out = doctor(c, 1, '! 没有安装 Caddy', '处理：ecaddy install')
-    check(out.count('\n') == 5, out)
+    check(out.count('\n') == 7, out)
     keep.close()
 
 
@@ -1663,7 +1663,7 @@ def doctor_backends(c):
     keep = healthy(c)
     port = keep.getsockname()[1]
     keep.close()
-    doctor(c, 1, f'! alpha.test 的后端没有响应：http://127.0.0.1:{port}', '处理：先确认这个服务在运行', absent=['后端都有'])
+    doctor(c, 1, f'! alpha.test 的后端没有响应：http://127.0.0.1:{port}', '处理：请检查后端服务是否启动、端口是否正确', absent=['后端都有'])
     # Any HTTP answer counts, and the list says the same.
     (c.root / 'bin/curl').unlink()
 
@@ -1793,10 +1793,10 @@ def help_and_status(c):
     before = exact(c)
     for command, lines in {
             'auth': ['用法：ecaddy auth <你的域名> [--user <用户名>] [--off]', '  ecaddy auth app.example.com --user me < 密码文件'],
-            'undo': ['用法：ecaddy undo [-y]', '撤销最近一次添加、修改、删除或接管站点，或访问密码的改动。之后又改过配置的，不会撤销。'],
+            'undo': ['用法：ecaddy undo [-y]', '只撤销上次站点或密码改动（含接管）。连证书一起删或后来改过配置，就无法撤销。'],
             'doctor': ['用法：ecaddy doctor'],
-            'backup': ['用法：ecaddy backup [文件]', '备份 Caddy 配置、反代登记、续签和复制设置。不含证书，恢复后 Caddy 会按需重新申请。'],
-            'restore': ['用法：ecaddy restore <备份文件> [-y]', '用备份替换现在的配置。恢复前会自动再备份一次，失败时退回原样。']}.items():
+            'backup': ['用法：ecaddy backup [文件]', '备份配置和设置，可能含密码或私钥，请勿外传。不含证书库，恢复后按需重新申请证书。'],
+            'restore': ['用法：ecaddy restore <备份文件> [-y]', '仅恢复自己的备份。先备份当前配置，再替换为备份中的配置。失败时尝试还原。']}.items():
         for args in [(command, '-h'), ('help', command), (command, '--help')]:
             p = c.cli(*args)
             check(p.returncode == 0 and not p.stderr and all(x in p.stdout.split('\n') for x in lines), args, p)

@@ -165,7 +165,7 @@ def menu():
     c=Fixture('menu');p=c.main('0\n')
     assert p.returncode==0
     for n in range(16):assert re.search(r'(?m)^\s*'+str(n)+r'(?:\)|[ \t])',p.stdout),n
-    for label in ['依赖检测与安装','依赖卸载','日志查看','日志轮转设置','证书管理','手动编辑']:assert label in p.stdout,label
+    for label in ['检查并安装依赖','卸载依赖','查看日志','设置日志轮转','证书管理','编辑 Caddyfile']:assert label in p.stdout,label
     assert '\x1b' not in p.stdout
     assert c.call('printf SOURCE_SAFE',expected=0).stdout=='SOURCE_SAFE'
 
@@ -230,7 +230,7 @@ def certificate_context():
     p=c.main('5\n9\n0\n0\n')
     assert '已有证书' in p.stdout and (c.dest/'alpha.test/fullchain.pem').exists()
     p=c.main('5\n8\n1\n0\n0\n')
-    assert '复制登记已取消' in p.stdout
+    assert '已停止为 alpha.test 自动复制证书。' in p.stdout
     assert (c.state/'export-domains').read_text()==''
 
 def certificate_empty():
@@ -294,9 +294,9 @@ def tty_pages():
     master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',48,40,0,0))
     proc=subprocess.Popen(['/bin/bash',str(script)],stdin=slave,stdout=slave,stderr=slave,env=c.env,start_new_session=True)
     os.close(slave);chunks=[];buffer=b''
-    steps=[('请输入选项: ',b'6\n'),('按回车返回',b'\n'),('请输入选项: ',b'2\n'),('输入编号管理，回车返回：',b'\n'),
-           ('请输入选项: ',b'5\n'),('请选择 > ',b'6\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
-           ('请选择 > ',b'0\n'),('请输入选项: ',b'0\n')]
+    steps=[('请选择：',b'6\n'),('按回车返回',b'\n'),('请选择：',b'2\n'),('输入编号管理，回车返回：',b'\n'),
+           ('请选择：',b'5\n'),('请选择：',b'6\n'),('请输入证书父目录',b'\n'),('按回车返回',b'\n'),
+           ('请选择：',b'0\n'),('请选择：',b'0\n')]
     deadline=time.monotonic()+20
     try:
         while time.monotonic()<deadline:

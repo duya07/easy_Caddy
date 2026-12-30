@@ -5,8 +5,8 @@ SCRIPT_UPDATE_SOURCE_URL='https://raw.githubusercontent.com/duya07/easy_Caddy/re
 
 # easy_Caddy —— Caddy 反向代理与证书的交互式管理脚本（单文件）
 #   交互菜单：sudo bash easyCaddy.sh        命令行：ecaddy <命令>（运行 ecaddy -h 查看）
-#   反向代理：你的域名 → 本机端口 / 其它网址；证书由 Caddy 自动申请与续签
-#   证书管理：单独申请、删除、续签设置、复制到其它目录
+#   反向代理：你的域名 → 本机端口 / 其他网址；证书由 Caddy 自动申请与续签
+#   证书管理：单独申请、删除、续签设置、复制到其他目录
 # 适用于 Debian/Ubuntu（APT + systemd）
 
 # Bash 会在外部命令之后自己改写 COLUMNS，窗口变化后留下旧值；关掉它，COLUMNS 只代表用户传入的宽度。
@@ -70,7 +70,7 @@ function install_caddy() (
     # install_caddy_failed <哪一步> [apt]：第二个参数为 apt 时，从 apt 的报错判断是不是软件源的问题
     install_caddy_failed() {
         local errors='' missing early='not valid yet|已经过期了' expired='is expired|起处于无效状态'
-        ui_warn "安装没有完成：$1。"
+        ui_warn "$1，站点配置未改。"
         # 去掉颜色码后只看 E: 开头的错误行。文件 404 或仓库没有 Release 文件：软件源的问题，重试没有用
         # “not valid yet”是本机时间慢了；apt 的中文译文把它写成“已经过期(已经过期了 …)”，真过期是“已经过期(自 … 起处于无效状态)”
         # 真过期分不清是软件源停更还是本机时间快了，两种都要说
@@ -79,19 +79,18 @@ function install_caddy() (
                 grep -E '^E:.*( 404 |[^A-Za-z]Release (file|文件))')
         missing=$(grep -m1 -vE "$early|$expired" <<< "$errors")
         if [ -n "$missing" ]; then
-            ui_sub "软件源里找不到需要的文件：$(install_caddy_host "$missing")"
-            ui_sub '常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。'
-            ui_sub '请换成可用的软件源，或升级系统后再安装。已有配置不受影响。'
+            ui_sub "软件源 $(install_caddy_host "$missing") 找不到所需文件。"
+            ui_sub '系统可能已停止维护，或软件源换了地址。'
+            ui_sub '反复重试未必有用，可换软件源或升级系统。'
         elif grep -qE "$early" <<< "$errors"; then
-            ui_sub '软件源的文件显示还没生效，多半是这台服务器的时间慢了。'
-            ui_sub '先用 date 查看时间，校准后重新运行安装。已有配置不受影响。'
+            ui_sub '软件源的文件还没到生效时间。'$'\n''这台服务器的时间很可能慢了。'
+            ui_sub '请用 date 核对时间，校准后再安装。'
         elif [ -n "$errors" ]; then
-            ui_sub "软件源的文件已过期：$(install_caddy_host "$errors")"
-            ui_sub '先用 date 查看时间；时间不对就校准后重新运行安装。'
-            ui_sub '时间没错，就是系统版本停止维护了，请更换软件源或升级系统。'
-            ui_sub '已有配置不受影响。'
+            ui_sub "软件源 $(install_caddy_host "$errors") 的文件已过期。"
+            ui_sub '请用 date 核对时间。快了就校准后再试。'
+            ui_sub '如果时间没错，可能是系统版本停止维护，'$'\n''或软件源换了地址。'
         else
-            ui_sub '网络正常后重新运行安装即可，不会影响已有配置。'
+            ui_sub '请先看上面的报错。如果是网络问题，'$'\n''等这台服务器能正常上网后再安装。'
         fi
         return 1
     }
@@ -103,7 +102,7 @@ function install_caddy() (
         printf '%s' "${host##*@}"
     }
     # install_caddy_apt <参数…>：运行 apt-get；报错照常显示，另存一份用来判断原因
-    # 只认得中文和英文的报错，系统是其它语言时让 apt 输出英文
+    # 只认得中文和英文的报错，系统是其他语言时让 apt 输出英文
     install_caddy_apt() {
         local rc english=(env LC_ALL=C)
         case "${LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in zh*) english=() ;; esac
@@ -113,25 +112,25 @@ function install_caddy() (
     echo "开始安装 Caddy..."
     work=$(mktemp -d) || { install_caddy_failed '无法创建临时目录'; return 1; }
     trap 'rm -rf -- "$work"' EXIT
-    install_caddy_apt update || { install_caddy_failed '更新软件包索引' apt; return 1; }
+    install_caddy_apt update || { install_caddy_failed '更新软件包列表失败' apt; return 1; }
     install_caddy_apt install -y debian-keyring debian-archive-keyring apt-transport-https gnupg curl jq openssl util-linux ||
-        { install_caddy_failed '安装所需工具' apt; return 1; }
+        { install_caddy_failed '所需工具安装失败' apt; return 1; }
 
     # 官方 GPG key
     curl -1sSLf -o "$work/key.asc" 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' && [ -s "$work/key.asc" ] ||
-        { install_caddy_failed '下载 Caddy 软件源密钥'; return 1; }
+        { install_caddy_failed 'Caddy 软件源密钥下载失败'; return 1; }
     gpg --batch --yes --dearmor -o "$work/key.gpg" "$work/key.asc" </dev/null && [ -s "$work/key.gpg" ] ||
-        { install_caddy_failed '转换 Caddy 软件源密钥'; return 1; }
+        { install_caddy_failed 'Caddy 软件源密钥转换失败'; return 1; }
     # 官方源
     curl -1sSLf -o "$work/caddy.list" 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' && [ -s "$work/caddy.list" ] ||
-        { install_caddy_failed '下载 Caddy 软件源列表'; return 1; }
+        { install_caddy_failed 'Caddy 软件源列表下载失败'; return 1; }
     sudo install -D -m 644 -- "$work/key.gpg" "$CADDY_APT_KEYRING" ||
-        { install_caddy_failed '保存 Caddy 软件源密钥'; return 1; }
+        { install_caddy_failed 'Caddy 软件源密钥保存失败'; return 1; }
     sudo install -D -m 644 -- "$work/caddy.list" "$CADDY_APT_LIST" ||
-        { install_caddy_failed '保存 Caddy 软件源列表'; return 1; }
+        { install_caddy_failed 'Caddy 软件源列表保存失败'; return 1; }
 
-    install_caddy_apt update || { install_caddy_failed '更新 Caddy 软件源索引' apt; return 1; }
-    install_caddy_apt install -y caddy || { install_caddy_failed '安装 caddy 软件包' apt; return 1; }
+    install_caddy_apt update || { install_caddy_failed 'Caddy 软件包列表更新失败' apt; return 1; }
+    install_caddy_apt install -y caddy || { install_caddy_failed 'Caddy 软件包安装失败' apt; return 1; }
     check_caddy_installed || { install_caddy_failed '安装后找不到 caddy 命令'; return 1; }
     echo "Caddy 安装成功！"
 )
@@ -665,7 +664,7 @@ undo_last() {
     undo_current "$CADDYFILE" "$PROXY_CONFIG_FILE" || return 1
     age=$((($(date +%s) - UNDO_TIME) / 60)); [ "$age" -ge 0 ] || age=0
     _ui_block '' '  ' '' "将撤销：$UNDO_ACTION（$age 分钟前）"
-    [ "$confirm" = yes ] || ui_confirm '确认撤销？[Y/n，回车=撤销]：' || return 1
+    [ "$confirm" = yes ] || ui_confirm '回车撤销，输入 n 取消：' || return 1
     work=$(mktemp -d) || return 1
     if ! caddy_prepare_transaction "$work"; then sudo rm -rf "$work"; return 1; fi
     # 以快照为准再核对一次；快照之后的变化由提交时的检查挡住
@@ -749,7 +748,7 @@ function apply_reverse_proxy() {
         cfg_domain=${cfg_domain,,}; cfg_domain=${cfg_domain%.}
         if [ "$cfg_domain" = "$wanted" ]; then
             if [ "$mode" != replace ] || [ "$old_line" != 0 ]; then
-                echo "错误：域名 ${domain} 已经有反向代理了。要换后端请选择“修改”，或先删除再添加。"
+                echo "错误：${domain} 已有反代。要更换后端，请选主菜单 3。也可以先删除再添加。"
                 sudo rm -rf "$work"; return 1
             fi
             old_line=$lineno; old_upstream=${cfg_line#* -> }
@@ -782,7 +781,7 @@ function apply_reverse_proxy() {
             site_read "$domain" "$work/original.caddy"
             case "$SITE_KIND" in static|redirect) site_domain_free "$domain" proxy; sudo rm -rf "$work"; return 1 ;; esac
             echo "错误：Caddyfile 里已经有 ${domain} 的站点，但它不是本脚本添加的反代。"
-            echo "      为避免覆盖你手写的配置，请先在“手动编辑配置”里删除或修改该站点。"
+            echo "      请先在菜单 9 修改或删除该站点，避免覆盖手写配置。"
             sudo rm -rf "$work"; return 1
         fi
         adopted=1
@@ -931,7 +930,7 @@ function proxy_normalize_upstream() {
         echo "错误：这里只填本机端口，例如 8080（1-65535）。"; return 1
     fi
     if [[ "$value" == /* ]]; then
-        echo "错误：后端不能只写路径。本机服务填端口（例如 8080），其它机器填网址（例如 http://192.168.1.10:8080）。"; return 1
+        echo "错误：后端不能只写路径。这台服务器上的服务填端口（例如 8080），其他机器填网址（例如 http://192.168.1.10:8080）。"; return 1
     fi
     if [[ ! "${value,,}" =~ ^https?:// ]]; then
         if [[ "$value" == *://* ]]; then echo "错误：后端网址只支持 http:// 或 https://。"; return 1; fi
@@ -946,8 +945,8 @@ function proxy_normalize_upstream() {
 function proxy_upstream_label() {
     local upstream=$1
     if upstream_is_loopback "$upstream"; then printf '本机端口 %s' "$(loopback_port "$upstream")"
-    elif [[ "$upstream" == https://* ]]; then printf '其它地址 · HTTPS'
-    else printf '其它地址 · HTTP'; fi
+    elif [[ "$upstream" == https://* ]]; then printf '其他地址 · HTTPS'
+    else printf '其他地址 · HTTP'; fi
 }
 
 # proxy_registry_upstream <域名>：已登记时输出其后端
@@ -1070,17 +1069,17 @@ function proxy_dns_hint() {
 #--------------------------------------------
 # 添加 / 修改反向代理（向导）
 #   “你的域名”= 访问者在浏览器里输入的地址，Caddy 为它申请证书
-#   “后端地址”= 真正提供内容的服务（本机端口或其它网址），也就是被反代的目标
+#   “后端地址”= 真正提供内容的服务（本机端口或其他网址），也就是被反代的目标
 #--------------------------------------------
 # proxy_backend_hint <any|local|remote>：后端地址的填写说明
 function proxy_backend_hint() {
     case "${1:-any}" in
-        local) ui_sub '填本机服务的端口，例如 8080（等同 http://127.0.0.1:8080）' ;;
+        local) ui_sub '填这台服务器上的服务端口，例如 8080（等同 http://127.0.0.1:8080）' ;;
         remote) ui_sub '填完整网址，例如 http://192.168.1.10:8080 或 https://example.org'
             ui_sub '只写协议、主机和端口，不能带路径（/xxx）' ;;
-        *) ui_sub '本机上的服务：直接填端口，例如 8080'
-            ui_sub '其它机器或网站：填网址，例如 http://192.168.1.10:8080、https://example.org'
-            ui_sub '不能带路径（/xxx）；没写 http:// 时按 http 处理' ;;
+        *) ui_sub '服务在这台服务器上，填端口，如 8080。'
+            ui_sub '在别处就填网址，如 https://example.org'
+            ui_sub '不能带路径。没写协议时默认使用 HTTP。' ;;
     esac
 }
 
@@ -1104,7 +1103,7 @@ proxy_port_hint() {
         }
         END {for (port in names) print port, names[port]}' <<< "$sockets" | LC_ALL=C sort -n)
     [ "${#rows[@]}" -gt 0 ] || return 0
-    ui_sub '本机正在使用的端口：'
+    ui_sub '这台服务器上正在使用的端口：'
     for port in "${rows[@]:0:12}"; do
         # 程序名来自外部：去掉控制字符，最多 20 列
         name=${port#* }; port=${port%% *}
@@ -1135,8 +1134,8 @@ function proxy_read_backend() {
 # proxy_read_domain：第 1 步，循环读取直到合法，结果放 PROXY_DOMAIN
 proxy_read_domain() {
     local input
-    ui_group '第 1 步：你的域名（访问者在浏览器里输入的地址）'
-    ui_sub '必须已解析到这台服务器，例如 app.example.com；不要带 http:// 和端口'
+    ui_group '第 1 步：访客用哪个域名访问？'
+    ui_sub '域名要指向这台服务器。'$'\n''如 app.example.com，不带 http:// 或端口。'
     while true; do
         ui_read input '你的域名：' || { ui_warn '输入结束，已取消。'; return 1; }
         ! PROXY_DOMAIN=$(proxy_normalize_domain "$input") || return 0
@@ -1148,13 +1147,13 @@ proxy_read_domain() {
 function proxy_show_plan() {
     local domain=$1 upstream=$2 port
     printf '\n'
-    ui_group '将要生效'
+    ui_group '请核对以下地址'
     printf '  '; ui_paint '1;96' "https://$domain"; printf '  →  '; ui_paint '1' "$upstream"; printf '\n'
-    ui_sub "访问者打开左边的地址，Caddy 把请求转给右边的后端（$(proxy_upstream_label "$upstream")）"
+    ui_sub "请求会转给这个后端（$(proxy_upstream_label "$upstream")）"
     if upstream_is_loopback "$upstream"; then
         port=$(loopback_port "$upstream")
         if [ "$(check_port_running "$port")" != 运行中 ]; then
-            ui_warn "本机端口 $port 现在没有服务在监听；可以先保存，后端启动后就能访问。"
+            ui_warn "没检测到有程序在用本机端口 $port。"$'\n'"可以先保存，稍后再启动后端。"
         fi
     fi
 }
@@ -1162,8 +1161,8 @@ function proxy_show_plan() {
 # proxy_wizard <any|local|remote>：交互式添加反代
 function proxy_wizard() {
     local kind=${1:-any} input domain existing mode=add
-    ui_sub '访问者打开 https://你的域名 时，Caddy 会把请求转给后端服务，'
-    ui_sub '并自动为“你的域名”申请、续签 HTTPS 证书。'
+    ui_sub 'Caddy 会把访客的请求转给后端服务。'
+    ui_sub '它还会自动申请和续签 HTTPS 证书。'
     printf '\n'
     proxy_read_domain || return 1
     domain=$PROXY_DOMAIN
@@ -1177,7 +1176,7 @@ function proxy_wizard() {
     else site_domain_free "$domain" proxy || return 1; fi
     proxy_dns_hint "$domain"
     printf '\n'
-    ui_group '第 2 步：后端地址（要被反代的服务）'
+    ui_group '第 2 步：后端地址（提供内容的服务）'
     proxy_backend_hint "$kind"
     proxy_port_hint
     proxy_read_backend "$kind" || return 1
@@ -1186,14 +1185,14 @@ function proxy_wizard() {
     if [ "$mode" = replace ]; then
         # 只换后端：证书、复制登记都不动
         ! proxy_site_missing "$domain" || ui_warn "$PROXY_SITE_ADD_AGAIN"
-        ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
+        ui_confirm '回车修改，输入 n 取消：' || return 1
         apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace || return 1
         undo_hint
         return 0
     fi
-    ui_confirm '确认添加？[Y/n，回车=添加]：' || return 1
+    ui_confirm '回车添加，输入 n 取消：' || return 1
     apply_reverse_proxy "$domain" "$PROXY_BACKEND" || return 1
-    ui_sub '要把证书给其它程序用：证书管理 → 7。'
+    ui_sub '要把证书给其他程序用：证书管理 → 7。'
     undo_hint
     certificate_after_proxy "$domain" keep
 }
@@ -1258,7 +1257,7 @@ function proxy_edit_domain() {
     fi
     proxy_show_plan "$domain" "$PROXY_BACKEND"
     printf '\n'
-    ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
+    ui_confirm '回车修改，输入 n 取消：' || return 1
     apply_reverse_proxy "$domain" "$PROXY_BACKEND" replace || return 1
     undo_hint
 }
@@ -1278,7 +1277,7 @@ function show_caddy_status() {
 #--------------------------------------------
 # 反代列表与状态
 #--------------------------------------------
-# proxy_backend_status <后端>：运行中/未运行（本机端口）或 可达/不可达（其它地址）
+# proxy_backend_status <后端>：运行中/未运行（本机端口）或 可达/不可达（其他地址）
 function proxy_backend_status() {
     if upstream_is_loopback "$1"; then check_port_running "$(loopback_port "$1")"
     else check_remote_upstream "$1"; fi
@@ -1529,7 +1528,7 @@ proxy_auth_password_problem() {
     local LC_ALL=C.UTF-8
     if [[ "$password" =~ [[:cntrl:]] ]]; then printf '密码里有不能识别的字符。'
     elif [ "${#password}" -lt 8 ]; then printf '密码太短，至少 8 位。'
-    elif [ "$bytes" -gt 72 ]; then printf '密码太长，请缩短一些。'
+    elif [ "$bytes" -gt 72 ]; then printf '密码超过 72 字节，请缩短。'
     else return 1; fi
 }
 
@@ -1566,7 +1565,7 @@ proxy_auth_set() (
         trap '[ -z "$saved" ] || stty "$saved"' EXIT
         [ -z "$saved" ] || stty -echo
         while true; do
-            proxy_auth_read_secret password '密码（至少 8 位，输入时不显示）：' || return 1
+            proxy_auth_read_secret password '密码（不显示，至少8位，最多72字节）：' || return 1
             if problem=$(proxy_auth_password_problem); then ui_warn "$problem"; continue; fi
             proxy_auth_read_secret again '再输一遍：' || return 1
             [ "$password" != "$again" ] || break
@@ -1600,7 +1599,7 @@ proxy_auth_menu() {
     proxy_auth_editable "$domain" || return 1
     if [ "$PROXY_AUTH_STATE" = set ]; then
         ui_item 1 '换一个密码'
-        ui_item 2 '取消密码'
+        ui_item 2 '取消访问密码，允许直接访问'
         ui_item 0 '返回'
         printf '\n'
         ui_read option '请选择：' || return 3
@@ -1843,7 +1842,7 @@ site_target_from() {
             return 1
         fi
         [[ ! "${value#*://}" =~ ^[^/?#]+/$ ]] || value=${value%/}
-        # 同一个域名的其它端口是另一个服务，可以跳；80 和 443 都会回到这个站点
+        # 同一个域名的其他端口是另一个服务，可以跳；80 和 443 都会回到这个站点
         host=${value#*://}; host=${host%%[/?#]*}; port=443
         [[ ! "$host" =~ :([0-9]+)$ ]] || port=$((10#${BASH_REMATCH[1]}))
         host=${3,,}
@@ -1880,7 +1879,7 @@ site_domain_free() {
     fi
     rm -f -- "$tmp"
     ui_warn "Caddyfile 里已有 $domain 的手写站点，脚本不会覆盖它。"
-    ui_sub '请先用“手动编辑配置”删除或修改那个站点，再回来添加。'
+    ui_sub '请先在菜单 9 修改或删除这个站点，再添加。'
     return 1
 }
 
@@ -1929,7 +1928,7 @@ site_ask_target() {
     local input prompt='目录：'
     if [ "$1" = static ]; then
         ui_sub '填服务器上的目录，例如 /var/www/site'
-        ui_sub '点开头的文件（如 .git、.env）不会公开；不显示文件列表。'
+        ui_sub '不显示文件列表。以点开头的文件和目录（如 .git、.env）不会公开，/.well-known/ 下的内容除外。'
     else
         prompt='网址：'
         ui_sub '例如 https://new.example.com'
@@ -1943,7 +1942,7 @@ site_ask_target() {
 
 site_show_plan() {
     printf '\n'
-    ui_group '将要生效'
+    ui_group '请核对以下内容'
     printf '  '; ui_paint '1;96' "https://$2"; printf '  →  '; ui_paint '1' "$SITE_NEW"; printf '\n'
     [ "$1" != static ] || site_directory_notes "$SITE_NEW"
     printf '\n'
@@ -1963,7 +1962,7 @@ site_wizard() {
     if [ "$kind" = static ]; then ui_group '第 2 步：网站目录'; else ui_group '第 2 步：跳到哪个网址'; fi
     site_ask_target "$kind" "$domain" || return 1
     site_show_plan "$kind" "$domain"
-    ui_confirm '确认添加？[Y/n，回车=添加]：' || return 1
+    ui_confirm '回车添加，输入 n 取消：' || return 1
     site_apply "$domain" "$kind" "$SITE_NEW" add || return 1
     undo_hint
     ! certificate_copy_registered "$domain" || sync_certificates "$domain"
@@ -1985,7 +1984,7 @@ site_change() {
     site_ask_target "$kind" "$domain" || return 1
     if [ "$SITE_NEW" = "$old" ]; then site_unchanged "$kind"; return 0; fi
     site_show_plan "$kind" "$domain"
-    ui_confirm '确认修改？[Y/n，回车=修改]：' || return 1
+    ui_confirm '回车修改，输入 n 取消：' || return 1
     site_apply "$domain" "$kind" "$SITE_NEW" replace || return 1
     undo_hint
 }
@@ -2052,7 +2051,7 @@ site_menu() {
 }
 
 #--------------------------------------------
-# 接管手写站点：只接脚本自己也会这样写的反代；块里其它内容一个字都不改
+# 接管手写站点：只接脚本自己也会这样写的反代；块里其他内容一个字都不改
 #--------------------------------------------
 # adopt_sites [Caddyfile]：列出还没由脚本管理、写了 reverse_proxy 或 import 的站点
 #   每行：地址数 顶层反代数 内层反代数 import 数 顶层反代的行号 地址…
@@ -2092,7 +2091,7 @@ adopt_inspect() {
     if [ -n "$more" ]; then
         [[ "$more" != '#'* ]] || return 1
         ADOPT_REASON='反代带有额外设置'
-        # 其它地址：必须已经和脚本的写法一样
+        # 其他地址：必须已经和脚本的写法一样
         [ "$more" = '{' ] && validate_remote_upstream "$new" >/dev/null && ! upstream_is_loopback "$new" &&
             proxy_replace_backend "$file" /dev/null "$ADOPT_DOMAIN" "$new" "$new" || return 1
         ADOPT_UPSTREAM=$new ADOPT_REASON=''; return 0
@@ -2102,10 +2101,10 @@ adopt_inspect() {
     elif [[ "$new" =~ ^:$port$ ]]; then new=http://127.0.0.1$new
     elif [[ "$new" =~ ^https?://$local_host(:$port)?$ ]]; then :
     else
-        # 能认出来的其它地址单独说明；裸端口、带路径、h2c://、占位符等都算特殊写法
+        # 能认出来的其他地址单独说明；裸端口、带路径、h2c://、占位符等都算特殊写法
         [[ "$new" == *://* ]] || new=http://$new
         [[ ! "$new" =~ ^http://($local_host|[0-9]*)$ ]] && validate_remote_upstream "$new" >/dev/null &&
-            ! upstream_is_loopback "$new" && ADOPT_REASON='后端是其它地址，接管会改变发给它的 Host'
+            ! upstream_is_loopback "$new" && ADOPT_REASON='后端是其他地址，接管会改变发给它的 Host'
         return 1
     fi
     validate_remote_upstream "$new" >/dev/null || return 1
@@ -2155,9 +2154,9 @@ adopt_site() (
     ui_sub '接管后，可以用脚本改后端、设密码、删除这个站点。'
     printf '  '; ui_paint '1;96' "$domain"; printf '  →  '; ui_paint '1' "$ADOPT_UPSTREAM"; printf '\n'
     if [ -n "$ADOPT_OLD" ]; then
-        printf '  会改这一行：\n    - %s\n    + reverse_proxy %s\n  其它内容不动。\n' "$ADOPT_OLD" "$ADOPT_UPSTREAM"
+        printf '  会改这一行：\n    - %s\n    + reverse_proxy %s\n  其他内容不动。\n' "$ADOPT_OLD" "$ADOPT_UPSTREAM"
     else printf '  Caddyfile 不用改。\n'; fi
-    [ "$confirm" = yes ] || ui_confirm '确认接管？[Y/n，回车=接管]：' || return 1
+    [ "$confirm" = yes ] || ui_confirm '回车接管，输入 n 取消：' || return 1
     if ! {
         if [ -s "$work/candidate.registry" ] && [ -n "$(tail -c 1 "$work/candidate.registry")" ]; then printf '\n'; fi
         printf '%s -> %s\n' "$domain" "$ADOPT_UPSTREAM"
@@ -2293,10 +2292,10 @@ proxy_site_summary() {
         1) copy='未开启' ;;
         *) copy='暂时读不到复制设置' ;;
     esac
-    printf '  '; ui_paint 90 '复制'; printf '  %s\n' "$copy"
+    printf '  '; ui_paint 90 '证书复制'; printf '  %s\n' "$copy"
     [ "$hint" != redirect ] || return 0
     proxy_auth_read "$name"
-    printf '  '; ui_paint 90 '密码'; printf '  %s\n' "$(proxy_auth_describe)"
+    printf '  '; ui_paint 90 '访问密码'; printf '  %s\n' "$(proxy_auth_describe)"
 }
 
 # proxy_site_menu <域名>：站点管理页；删除成功或返回时结束
@@ -2340,10 +2339,10 @@ proxy_site_menu() {
 
 # 站点页的“证书设置”；没有执行操作时返回 1
 proxy_site_certificate_menu() {
-    local name=${1,,} option registered label='开启复制'
+    local name=${1,,} option registered label='开启自动复制'
     name=${name%.}
     certificate_copy_registered "$name"; registered=$?
-    [ "$registered" != 0 ] || label='取消复制'
+    [ "$registered" != 0 ] || label='停止自动复制'
     ui_page '证书设置'
     ui_sub "$name"
     printf '\n'
@@ -2362,12 +2361,12 @@ proxy_site_certificate_menu() {
     return 0
 }
 
-# 菜单 2：交互终端里可以输入编号进入站点页；其它情况只显示列表
+# 菜单 2：交互终端里可以输入编号进入站点页；其他情况只显示列表
 proxy_browse_menu() {
     local input index manual prompt
     local -a domains
     while true; do
-        ui_page '查看反向代理'
+        ui_page '管理站点'
         show_reverse_proxies
         mapfile -t domains < <(proxy_registry_domains; site_domains)
         # 只有 import 的站点看不出有没有反代，不为它提示接管
@@ -2452,14 +2451,14 @@ function delete_reverse_proxy() {
         if [ "$rule_rc" = 0 ]; then cert_mode=keep; else cert_mode=leave; fi
         if [ "$confirm" != yes ]; then
             case "$rule_rc:$rule" in
-                0:on*) keep_note='证书继续自动续签' ;;
+                0:on*) keep_note='保留证书，继续自动续签' ;;
                 0:*) keep_note='证书保留，自动续签仍是关闭的' ;;
                 *) keep_note='证书文件留着，但不再续签' ;;
             esac
             ui_item 1 "只删$name" "$keep_note"
-            ui_item 2 '连证书一起删' '同时清理 Caddy 里的证书文件'
+            ui_item 2 '连证书一起删' '无法撤销。会删除证书和续签设置。'$'\n''自动复制会停止，已复制的文件会保留。'
             ui_item 0 '取消'
-            ui_read answer '请选择：' || { ui_warn '输入结束，已取消。'; return 1; }
+            ui_read answer '选 1 或 2 立即删除，回车取消：' || { ui_warn '输入结束，已取消。'; return 1; }
             case "$(proxy_trim "$answer")" in
                 1) ;;
                 2) cert_mode=delete ;;
@@ -2500,7 +2499,7 @@ function delete_reverse_proxy() {
         if ! caddy_site_text "$work/original.caddy" "$target" > "$work/site.txt" ||
             ! certificate_site_policy "$work/site.txt" "$target" > "$work/policy.txt" ||
             ! span=$(caddy_site_span "$work/original.caddy" "$target" delete); then
-            echo "错误：没能找到 $target 的证书设置段，未改动。可选择“证书一起删除”，或用手动编辑处理。"
+            echo "错误：找不到 $target 的证书设置，未修改。可用菜单 9 手动编辑，或选“连证书一起删”（无法撤销）。"
             sudo rm -rf "$work"; return 1
         fi
         read -r begin end <<< "$span"
@@ -2523,7 +2522,7 @@ function delete_reverse_proxy() {
     if [ "$kind" = proxy ]; then ui_ok "反向代理删除成功：https://$target"
     else ui_ok "站点删除成功：https://$target"; fi
     case "$cert_mode" in
-        keep) ui_sub "证书已保留，Caddy 会继续为 $target 自动续签；以后再添加${name}会直接沿用。" ;;
+        keep) ui_sub "已保留 $target 的证书和原来的续签设置。以后再添加${name}时会沿用。" ;;
         delete) certificate_remove "$target" yes || return 1 ;;
         *) ui_sub "如果这个域名的证书也不要了：证书管理 → 删除证书。" ;;
     esac
@@ -2606,7 +2605,7 @@ backup_now() {
     [ -d "$(dirname -- "$output")" ] || { certificate_error "目录不存在：$(dirname -- "$output")"; return 1; }
     backup_create "$output" || { ui_warn '备份没有成功。'; return 1; }
     ui_ok "已备份：$output"
-    ui_sub '不含证书；备份里可能有密码或私钥，不要发给别人。'
+    ui_sub '备份不含 Caddy 证书库。'$'\n''备份里可能有密码或私钥，请勿外传。'
     ! site_has_static || ui_sub '不含网站文件，请自己备份目录。'
 }
 
@@ -2799,7 +2798,7 @@ restore_from() (
     local source=$1 confirm=${2:-ask} answer backup count sites created mode message code domain root rule missing=no running=no
     local RESTORE_WORK='' RESTORE_KEEP=no RESTORE_TEMP='' RESTORE_RELOADED=no RESTORE_LOCK_A RESTORE_LOCK_B
     local -a RESTORE_LOG=() RESTORE_PUT=() RESTORE_GONE=()
-    local broken='这份备份不完整或被改过，没有恢复。'
+    local broken='备份内容或文件权限未通过检查，没有恢复。'
     check_caddy_installed || { ui_warn '请先安装 Caddy：ecaddy install'; return 1; }
     [[ "$source" == /* ]] || source=$PWD/$source
     restore_exists "$source" || { ui_warn "找不到备份文件：$source"; return 1; }
@@ -2823,11 +2822,11 @@ restore_from() (
     printf '  备份时间：%s\n  反代：%s 个\n' "$(date -d "$created" '+%F %H:%M:%S')" "$count"
     sites=$(site_domains "$RESTORE_WORK/files$CADDYFILE" | wc -l)
     [ "$sites" = 0 ] || printf '  静态网站和跳转：%s 个\n' "$sites"
-    ! site_has_static "$RESTORE_WORK/files$CADDYFILE" || ui_sub '不含网站文件，请自己备份目录。'
-    ui_warn '会替换现在的 Caddyfile、反代登记、续签和复制设置'
+    ! site_has_static "$RESTORE_WORK/files$CADDYFILE" || ui_sub '备份不含网站文件，请另行恢复网站目录。'
+    ui_warn '请只恢复自己保存的备份。'$'\n''将覆盖 Caddyfile 和反代登记，'$'\n''续签和复制设置也会被替换。'
     ui_field '现在的配置会先备份到' "$backup"
     if [ "$confirm" != yes ]; then
-        ui_read answer '确认恢复？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
+        ui_read answer '确认恢复？[y/N，回车取消]：' || { ui_warn '输入结束，已取消。'; return 1; }
         case "${answer,,}" in y|yes) ;; *) ui_sub '已取消，没有改动。'; return 1 ;; esac
     fi
 
@@ -2932,14 +2931,14 @@ function remove_caddy() {
     local confirm unit backup timer program failed=0 caddy_active=no
     local -a stopped=()
     backup=$(backup_default_path)
-    ui_warn '将要执行：'
-    ui_sub '· 卸载 Caddy，所有站点立即停止访问'
-    ui_sub "· 删除 $CADDY_CONFIG_DIR（含手写配置和历史备份）"
-    ui_sub '· 删除 Caddy 申请的全部证书；重装并重新添加站点后才会重新申请'
-    ui_sub '· 删除反代登记、续签和复制设置、脚本的两个后台任务'
-    ui_sub "会先备份配置（不含证书）到 $backup"
+    ui_warn '卸载 Caddy 后，所有站点会立即停用。'
+    ui_sub '以下内容会被删除：'
+    ui_sub "· $CADDY_CONFIG_DIR（含手写配置和历史备份）"
+    ui_sub '· Caddy 申请的全部证书。重装后，'$'\n''要重新添加站点才会再次申请证书。'
+    ui_sub '· 反代登记、续签和复制设置，'$'\n''以及脚本的两个后台任务'
+    ui_sub "卸载前会备份配置，不含 Caddy 证书库。"$'\n'"备份可能含密码或私钥，请勿外传。"$'\n'"备份文件："$'\n'"$backup"
     ui_sub '保留：ecaddy 命令、已经复制出去的证书'
-    ui_read confirm '确认卸载请输入 yes：' || { ui_warn '输入结束，已取消。'; return 1; }
+    ui_read confirm '输入 yes 卸载，其他输入取消：' || { ui_warn '输入结束，已取消。'; return 1; }
     if [ "$confirm" != yes ]; then ui_sub '已取消。'; return 0; fi
     if ! backup_create "$backup"; then
         ui_warn '备份没有成功，已停止卸载，什么都没有删除。'
@@ -3064,11 +3063,17 @@ _ui_wrap() {
     if [ -n "$line" ] || [ "${#UI_LINES[@]}" -eq 0 ]; then UI_LINES+=("$line"); fi
 }
 
-# _ui_block <sgr> <首行前缀> <前缀后的标记> <文本>：终端里折行并对齐，其它输出保持一行
+# _ui_block <sgr> <首行前缀> <前缀后的标记> <文本>：终端里折行并对齐，其他输出不折行；文本自带的换行都对齐
 _ui_block() {
     local sgr=$1 prefix=$2 mark=$3 text=$4 cols line indent
-    if [ ! -t 1 ]; then printf '%s' "$prefix"; ui_say "$sgr" "$mark$text"; return 0; fi
     if [ -z "$mark" ] && [[ "$text" == '· '* ]]; then mark='· '; text=${text#'· '}; fi
+    if [ ! -t 1 ]; then
+        if [[ "$text" == *$'\n'* ]]; then
+            _ui_width "$prefix$mark" indent; printf -v line '\n%*s' "$indent" ''
+            text=${text//$'\n'/$line}
+        fi
+        printf '%s' "$prefix"; ui_say "$sgr" "$mark$text"; return 0
+    fi
     _ui_cols cols; _ui_width "$prefix$mark" indent
     _ui_wrap "$text" "$((cols - indent))"
     for line in "${UI_LINES[@]}"; do
@@ -3105,14 +3110,14 @@ ui_pad() {
 }
 
 # ui_item <编号> <名称> [说明] [名称 SGR] [说明 SGR]
-#   形如 "    1  添加反向代理      本机端口或其它网址"，终端太窄时说明换到下一行
+#   形如 "    1  添加反向代理      本机端口或其他网址"，终端太窄时说明换到下一行
 ui_item() {
     local num=${1:-} label=${2:-} desc=${3:-} lsgr=${4:-} dsgr=${5:-90} cols lw=18 w dw
     _ui_cols cols
     printf '  '; ui_paint 36 "$(printf '%3s' "$num")"; printf '  '
     if [ -z "$desc" ]; then ui_say "$lsgr" "$label"; return 0; fi
     _ui_width "$label" w; _ui_width "$desc" dw
-    if [ $((7 + lw + 2 + dw)) -gt "$cols" ] || [ "$w" -gt "$lw" ]; then
+    if [ $((7 + lw + 2 + dw)) -gt "$cols" ] || [ "$w" -gt "$lw" ] || [[ "$desc" == *$'\n'* ]]; then
         ui_say "$lsgr" "$label"
         _ui_block "$dsgr" '       ' '' "$desc"
         return 0
@@ -3309,32 +3314,32 @@ certificate_select_domain() {
     CERT_SELECTED_DOMAIN=$input
 }
 
-# 主菜单：组名占一行；其它行是 编号|名称|说明|名称颜色
+# 主菜单：组名占一行；其他行是 编号|名称|说明|名称颜色
 MAIN_MENU=(
-    '反向代理'
-    '1|添加反向代理|你的域名 → 本机端口或其它网址'
-    '2|查看反向代理|列表与后端状态'
-    '3|修改反向代理|只换后端，证书不变'
+    '站点'
+    '1|添加反向代理|你的域名 → 本机端口或其他网址'
+    '2|管理站点|查看后端、设置密码、查看日志'
+    '3|更换反代后端|证书和续签设置不变'
     '4|删除反向代理|可选保留或删除证书'
     '19|静态网站和跳转|打开目录里的文件 / 跳到别的网址'
     '证书'
     '5|证书管理|申请 / 删除 / 续签 / 复制'
     'Caddy 服务'
     '6|服务状态'
-    '7|重启 Caddy'
-    '8|日志查看'
-    '9|手动编辑 Caddyfile|先校验再生效'
+    '7|重启 Caddy|所有站点会短暂中断'
+    '8|查看日志'
+    '9|编辑 Caddyfile|检查通过后生效'
     '检查与恢复'
     '16|体检|只检查，不改动'
-    '17|备份与恢复'
-    '18|撤销上次改动'
+    '17|备份与恢复|备份配置，不含 Caddy 证书库'
+    '18|撤销上次改动|如果连证书一起删了，就无法撤销'
     '安装与维护'
     '10|安装 Caddy|官方 APT 源'
-    '11|依赖检测与安装'
-    '12|日志轮转设置'
-    '13|检查 / 更新脚本|不影响配置与证书'
-    '14|卸载 Caddy|删除配置|31'
-    '15|依赖卸载|默认只卸本脚本装的'
+    '11|检查并安装依赖|只安装缺少的软件包'
+    '12|设置日志轮转|定期归档证书复制日志'
+    '13|检查并更新脚本|确认后更新，不改配置和证书'
+    '14|卸载 Caddy|停用站点，删除配置和证书|31'
+    '15|卸载依赖|默认只卸载脚本安装并记录的包'
 )
 
 # show_menu_items <单列|两列>：两列时不显示说明和组名，左边 22 列
@@ -3365,9 +3370,9 @@ show_menu_items() {
 show_menu() {
     local caddy_status count sites state color cols width narrow=no
     caddy_status=$(systemctl is-active caddy 2>/dev/null)
-    count="反代 $(proxy_registry_domains 2>/dev/null | wc -l) 个"
+    count="反代 $(proxy_registry_domains 2>/dev/null | wc -l)"
     sites=$(site_domains 2>/dev/null | wc -l)
-    [ "$sites" = 0 ] || count+="   网站 $sites 个"
+    [ "$sites" = 0 ] || count+="   静态/跳转 $sites"
     ui_page ''
     _ui_cols cols
     if [ -t 1 ] && [ "$cols" -lt 60 ]; then narrow=yes; else ui_header 'Caddy 一键部署与管理'; fi
@@ -3405,22 +3410,22 @@ function certificate_menu() {
     local option
     while true; do
         ui_page '证书管理'
-        ui_sub '给反代过的域名 Caddy 会自动申请证书，这里处理“单独申请、删错、复制给其它程序”等情况。'
+        ui_sub '添加反代时，Caddy 会自动申请证书。'
         printf '\n'
         ui_group '查看'
         ui_item 1 '证书列表' '有效期、续签、复制状态'
-        ui_item 2 '等待证书签发' '刚添加的域名可在此等结果'
+        ui_item 2 '等待证书签发' '查看签发进度'
         printf '\n'
-        ui_group '申请与删除'
-        ui_item 3 '申请证书' '只要证书，不配置反代'
+        ui_group '申请、删除与续签'
+        ui_item 3 '申请证书' '不添加反代'
         ui_item 4 '删除证书' '申请错了或不再需要'
-        ui_item 5 '自动续签设置' '开启 / 关闭 / 提前天数'
+        ui_item 5 '自动续签设置' '开关和提前天数'
         printf '\n'
-        ui_group '复制给其它程序使用（可选）'
-        ui_item 6 '设置复制目录' '证书复制到哪个父目录'
-        ui_item 7 '开启某个域名的复制'
-        ui_item 8 '取消某个域名的复制'
-        ui_item 9 '立即同步一次'
+        ui_group '复制证书和私钥给其他程序'
+        ui_item 6 '设置复制目录' '按域名建子目录'
+        ui_item 7 '开启自动复制'
+        ui_item 8 '停止自动复制'
+        ui_item 9 '立即复制一次'
         printf '\n'
         ui_group '诊断'
         ui_item 10 '查看域名日志'
@@ -3428,7 +3433,7 @@ function certificate_menu() {
         printf '\n'
         ui_item 0 '返回主菜单'
         printf '\n'
-        ui_read option '请选择 > ' || return 0
+        ui_read option '请选择：' || return 0
         case "$option" in
             1) ui_page '证书列表'; certificate_browse_menu; continue ;;
             2) ui_page '等待证书签发'
@@ -3437,15 +3442,15 @@ function certificate_menu() {
             4) ui_page '删除证书'; certificate_remove_menu ;;
             5) ui_page '自动续签设置'; certificate_renewal_menu ;;
             6) ui_page '设置复制目录'; certificate_set_directory_menu ;;
-            7) ui_page '开启域名复制'
+            7) ui_page '开启自动复制'
                 if certificate_overview full && certificate_select_domain available; then
                     certificate_copy_enable "$CERT_SELECTED_DOMAIN" yes
                 fi ;;
-            8) ui_page '取消域名复制'
+            8) ui_page '停止自动复制'
                 if certificate_overview state && certificate_select_domain registered; then
                     certificate_copy_cancel "$CERT_SELECTED_DOMAIN"
                 fi ;;
-            9) ui_page '立即同步'; certificate_overview full && sync_certificates ;;
+            9) ui_page '立即复制一次'; certificate_overview full && sync_certificates ;;
             10) ui_page '查看域名日志'
                 if certificate_overview state && certificate_select_domain available; then
                     certificate_show_logs "$CERT_SELECTED_DOMAIN"
@@ -3580,7 +3585,7 @@ dependency_install_menu() (
     dependency_report || return 1
     [ "${#DEPENDENCY_MISSING_PACKAGES[@]}" -gt 0 ] || { printf '所有依赖已满足，无需安装；已有包归属保持不变。\n'; return 0; }
     printf '本次仅安装以下缺失项：\n'; printf '  %s\n' "${DEPENDENCY_MISSING_PACKAGES[@]}"
-    printf '确认安装？[y/yes，默认 n]：\n'
+    printf '确认安装？[y/N，回车取消]：\n'
     IFS= read -r answer || return 0
     case "${answer,,}" in y|yes) ;; *) printf '操作已取消。\n'; return 0 ;; esac
     dependency_prepare_state || return 1
@@ -3630,7 +3635,7 @@ dependency_protected() {
 dependency_uninstall_menu() (
     umask 077
     local choice answer owned candidates package plan rc=0 stage lock_fd
-    printf '依赖卸载范围：\n 1) 仅本功能新安装并记录的依赖（默认）\n 2) 全部相关可卸载依赖（包括原有依赖）\n 0) 取消\n'
+    printf '请选择要卸载的依赖：\n 1) 只卸载脚本安装并记录的包（默认）\n 2) 卸载所有可卸载的相关包，包括原有的包\n 0) 取消\n'
     IFS= read -r choice || return 0
     case "$choice" in ''|1) choice=1 ;; 2) ;; 0) return 0 ;; *) certificate_error '无效卸载范围。'; return 1 ;; esac
     dependency_prepare_state || return 1
@@ -3662,7 +3667,7 @@ dependency_uninstall_menu() (
     done < <(printf '%s\n' "$plan" | awk '$1 == "Remv" {print $2}')
     [ "${#removals[@]}" -gt 0 ] || { printf 'APT 没有需要移除的项目。\n'; return 0; }
     printf '\n本次将卸载的具体项目：\n'; printf '  %s\n' "${removals[@]}"
-    printf '只执行上述清单，不运行 autoremove。确认卸载？[y/yes，默认 n]：\n'
+    printf '只卸载列出的软件包，不运行 autoremove。\n确认卸载？[y/N，回车取消]：\n'
     IFS= read -r answer || return 0
     case "${answer,,}" in y|yes) ;; *) printf '操作已取消。\n'; return 0 ;; esac
     stage=$(mktemp -d "$DEPENDENCY_STATE_DIR/.uninstall.XXXXXX") || return 1
@@ -3697,14 +3702,14 @@ log_journal_view() {
 logs_menu() {
      local option
      while true; do
-         ui_page '日志查看'
+         ui_page '查看日志'
          ui_item 1 'Caddy 服务日志' '最近 200 行'
          ui_item 2 '证书同步文件日志' '最近 200 行'
          ui_item 3 '证书同步任务日志' '最近 200 行'
          ui_item 4 '按域名查看日志' '先选择域名'
          ui_rule '90' '─'
          ui_item 0 '返回'
-         printf '请选择 > '
+         printf '请选择：'
          IFS= read -r option || return 0
          case "$option" in
              1) ui_page 'Caddy 服务日志'; log_journal_view caddy ;;
@@ -3848,7 +3853,7 @@ log_rotation_menu() {
      IFS= read -r choice || return 0
      case "$choice" in 1) period=daily ;; 2) period=weekly ;; 3) period=monthly ;; 0|'') return 0 ;; *) certificate_error '无效轮转周期。'; return 1 ;; esac
      printf '\n将轮转 %s/sync.log，保留14份，大小触发10MiB，周期%s。\n' "$CERT_STATE_DIR" "$period"
-     ui_ask '确认应用？[y/yes，默认 n]：'
+     ui_ask '确认应用？[y/N，回车取消]：'
      IFS= read -r answer || return 0
      case "${answer,,}" in y|yes) log_rotation_apply "$period" ;; *) printf '操作已取消。\n' ;; esac
 }
@@ -4466,7 +4471,7 @@ function install_certificate_sync_timer() (
     chmod 600 -- "$service" "$timer" || return 1
     local service_message
     if ! service_message=$(systemctl daemon-reload 2>&1) || ! service_message=$(systemctl enable --now easy-caddy-cert-sync.timer 2>&1); then
-        certificate_error '后台证书检查没有启用。设置仍保留，可重试开启；立即同步仍可手动运行。'
+        certificate_error '后台证书检查没有启用。设置仍保留，可重试开启；也可以用“立即复制一次”手动复制。'
         printf '%s\n' "$service_message" >&2
         return 1
     fi
@@ -4486,7 +4491,7 @@ certificate_ask_directory() {
     local domain=$1 path
     CERT_CHOSEN_DIRECTORY=''
     ui_sub "填一个父目录，脚本会在下面自动建 $domain 子目录。"
-    ui_sub "例如填 /root/cert，证书就放在 /root/cert/$domain/fullchain.pem 和 privkey.pem。"
+    ui_sub "例如填 /root/cert，证书和私钥分别存为 /root/cert/$domain/fullchain.pem 和 privkey.pem。"
     ui_read path '请输入证书父目录（绝对路径或 ~/）：' || { printf '输入结束，已取消。\n'; return 1; }
     certificate_check_directory "$path" "$domain"
 }
@@ -4515,7 +4520,7 @@ certificate_copy_enable() {
         fi
         certificate_ask_directory "$domain" && set_certificate_export_directory "$CERT_CHOSEN_DIRECTORY" || return 1
     fi
-    if [ "$registered" = 0 ]; then ui_sub "$domain 已经开启复制，不用重复设置。"
+    if [ "$registered" = 0 ]; then ui_sub "$domain 已经开启自动复制，不用重复设置。"
     else register_certificate_export "$domain" || return 1; fi
     sync_certificates "$domain" || rc=1
     install_certificate_sync_timer || rc=1
@@ -4526,13 +4531,13 @@ certificate_copy_enable() {
         dest=$(certificate_read_directory) || return 1
         ui_sub "目标目录：$dest/$domain"
     else
-        printf '已开启 %s 的证书复制；证书签发或续签后会自动更新副本。\n' "$domain"
+        printf '已开启 %s 的自动复制，签发或续签后会更新证书和私钥副本。\n' "$domain"
     fi
 }
 
 certificate_copy_cancel() {
     unregister_certificate_export "$1" &&
-        printf '复制登记已取消：%s（已复制出去的文件保留不动）\n' "$1"
+        printf '已停止为 %s 自动复制证书。已复制的文件会保留。\n' "$1"
 }
 
 # 单独申请证书时询问是否复制；只收集输入，申请成功后才提交。
@@ -4540,7 +4545,7 @@ function certificate_collect_choice() {
     CERT_CHOICE=no; CERT_CHOSEN_DIRECTORY=''; CERT_DIRECTORY_IS_NEW=0
     local answer path domain=${1:-${CERT_SELECTED_DOMAIN:-example.com}}
     while true; do
-        ui_read answer '证书要另外复制一份给其它程序用吗？[y/N，回车=不需要]：' || { printf '输入结束，已取消。\n'; return 1; }
+        ui_read answer '要复制证书和私钥给其他程序吗？[y/N]：' || { printf '输入结束，已取消。\n'; return 1; }
         case "${answer,,}" in y|yes) CERT_CHOICE=yes; break ;; n|no|'') return 0 ;; *) printf '请输入 y/yes 或 n/no。\n' ;; esac
     done
     if [ -e "$CERT_STATE_DIR/export-directory" ]; then
@@ -4865,7 +4870,7 @@ certificate_automation_describe() {
     elif [ "$phase" = fixed ]; then
         printf '自动续签：已关闭，当前加载固定证书；到期前需要手动重新开启续签。\n'
     else
-        printf '自动续签：已选择关闭；等待首次签发，完成后后台任务会切换为固定证书。\n'
+        printf '自动续签：已选择关闭。等首次签发后，后台切换到固定证书才会生效。\n'
     fi
 }
 
@@ -4897,7 +4902,7 @@ certificate_policy_candidate() {
         (set -o pipefail; head -c "$finish" -- "$input" | tail -c "$((finish-start))") > "$output.site" || return 1
         IFS= read -r first < "$output.site" || return 1
         if ! [[ "$first" =~ ^[[:space:]]*(https://)?${domain//./\.}[[:space:]]*\{[[:space:]]*$ ]]; then
-            certificate_error '这个站点的地址写法较复杂或仅启用了 HTTP，请用手动编辑调整 TLS；原配置保持不变。'; return 1
+            certificate_error '这个站点的地址写法较复杂或仅启用了 HTTP，请用菜单 9 调整 TLS；原配置保持不变。'; return 1
         fi
         LC_ALL=C awk -v domain="$domain" '
             {text=$0; gsub(/^[ \t\r]+|[ \t\r]+$/, "", text)}
@@ -4908,7 +4913,7 @@ certificate_policy_candidate() {
         ' "$output.site" > "$output.clean" || { certificate_error '脚本管理的 TLS 标记不完整，未覆盖。'; return 1; }
         # basic_auth 里的“用户名 哈希”不是指令，用户名可能正好叫 tls
         if grep -Ev '^[[:space:]]*[A-Za-z0-9._-]+[[:space:]]+\$2[aby]\$' "$output.clean" | grep -Eq '^[[:space:]]*(tls|import)[[:space:]]'; then
-            certificate_error '此站点已有手工 TLS 或 import 设置；为保留你的配置，请先在手动编辑中处理，未自动覆盖。'; return 1
+            certificate_error '此站点已有手工 TLS 或 import 设置；为保留你的配置，请先用菜单 9 处理，未自动覆盖。'; return 1
         fi
         head -c "$start" -- "$input" > "$output" || return 1
         {
@@ -5084,7 +5089,7 @@ certificate_renewal_choice() {
     ui_read answer '证书到期前自动续签吗？[Y/n，回车=开启]：' || return 1
     case "${answer,,}" in
         n|no) CERT_RENEWAL_MODE=off; CERT_RENEWAL_DAYS=0
-            ui_sub '只签发这一次：签发后改为固定证书，到期需要你自己处理。'; return 0 ;;
+            ui_sub '有证书就直接改用固定证书。还没有的，等首次签发后再切换。到期前请手动处理。'; return 0 ;;
         y|yes|'') ;;
         *) certificate_error '请输入 y 或 n。'; return 1 ;;
     esac
@@ -5099,7 +5104,7 @@ certificate_request_menu() {
     local input domain action=keep directory='' registered
     ui_sub '只要证书、暂时不配置反代时使用；以后给这个域名添加反代，会直接沿用这张证书。'
     ui_sub '已经添加了反代的域名不用在这里申请，Caddy 已自动处理。'
-    ui_sub '前提：域名已解析到本机，80 或 443 端口能从公网访问。通配符证书请手动配置。'
+    ui_sub '域名要指向这台服务器，公网要能访问 80 或 443 端口。通配符证书请手动配置。'
     printf '\n'
     ui_read input '要申请证书的域名（直接回车取消）：' || return 1
     [ -n "$(proxy_trim "$input")" ] || { ui_sub '已取消。'; return 0; }
@@ -5153,7 +5158,7 @@ certificate_remove() {
     domain=$(proxy_normalize_domain "$domain") || { printf '%s\n' "$domain"; return 1; }
     if proxy_registry_upstream "$domain" >/dev/null; then
         ui_warn "$domain 还有反向代理在使用这张证书。"
-        ui_sub '只删证书的话，Caddy 会立刻为它重新申请。要不再使用这个域名，请把反代一起删除。'
+        ui_sub '只删证书，Caddy 会立即重新申请。一起删除会停用反代，手写配置也会删除，无法撤销。'
         [ "$confirm" != yes ] || { echo "错误：$domain 仍有反代，未删除证书。"; return 1; }
         ui_read answer '连同反向代理一起删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
         case "${answer,,}" in
@@ -5166,7 +5171,7 @@ certificate_remove() {
         answer=站点
         case "$SITE_HINT" in static) answer=静态网站 ;; redirect) answer=跳转 ;; esac
         ui_warn "$domain 还有$answer在使用这张证书。"
-        ui_sub '只删证书的话，Caddy 会立刻为它重新申请。要不再使用这个域名，请把站点一起删除。'
+        ui_sub '只删证书，Caddy 会立即重新申请。一起删除会停用站点，手写配置也会删除，无法撤销。'
         [ "$confirm" != yes ] || { echo "错误：$domain 仍有$answer，未删除证书。"; return 1; }
         ui_read answer '连同站点一起删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
         case "${answer,,}" in
@@ -5183,7 +5188,7 @@ certificate_remove() {
             else
                 rm -f -- "$tmp"
                 echo "错误：Caddyfile 里有手写的 $domain 站点在使用这张证书，删除后 Caddy 会立刻重新申请。"
-                echo "      请先在“手动编辑 Caddyfile”里删除该站点，再回来删除证书。"
+                echo "      请先在菜单 9 删除该站点，再删除证书。"
                 return 1
             fi
             rm -f -- "$tmp"
@@ -5210,7 +5215,7 @@ certificate_remove() {
     ui_sub '· 复制登记（已经复制出去的文件保留不动）'
     ui_warn '同一域名 7 天内最多签发 5 次（Let’s Encrypt 限制），不要反复删了重申。'
     if [ "$confirm" != yes ]; then
-        ui_read answer '确定删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
+        ui_read answer '删除证书后无法撤销。确认删除？[y/N]：' || { ui_warn '输入结束，已取消。'; return 1; }
         case "${answer,,}" in y|yes) ;; *) ui_sub '已取消，未改动。'; return 1 ;; esac
     fi
     # 1. 先从配置里移除，Caddy 才不会再申请
@@ -5244,7 +5249,7 @@ certificate_remove() {
     fi
     ui_ok "证书删除成功：$domain"
     ui_sub '如果马上要用正确的域名重新申请：证书管理 → 申请证书，或直接添加反代。'
-    ui_sub 'Caddy 运行中可能仍在内存里保留旧证书；需要彻底清掉时重启一次 Caddy（ecaddy restart）。'
+    ui_sub '内存里可能还有旧证书。要彻底清除，请运行 ecaddy restart，所有站点会短暂中断。'
     return 0
 }
 
@@ -5409,8 +5414,8 @@ certificate_failure_reason() {
     esac
     case "$type" in
         dns) title='域名还没有解析'; next='到域名商添加 A 记录，指向这台服务器的公网 IP。' ;;
-        connection) title='外面连不上这台服务器的 80 或 443 端口'; next='检查云厂商安全组和本机防火墙，放行 TCP 80 和 443。' ;;
-        unauthorized) title='验证请求到了别的机器或代理'
+        connection) title='外面连不上这台服务器的 80 或 443 端口'; next='请检查云服务商的安全组和这台服务器的防火墙，放行 TCP 80 和 443。' ;;
+        unauthorized) title='验证请求可能到了其他服务器或代理'
             next='确认域名指向这台服务器；有 AAAA 记录也要一起核对。用了 Cloudflare 小黄云的，先改成“仅 DNS”再等签发。' ;;
         rate) title='申请次数太多，CA 暂时不再受理'; next='不要反复删除重申。'
             if [ "$retry" = - ]; then next+='Caddy 稍后会自动再试。'
@@ -5468,8 +5473,8 @@ certificate_ui_domain_status() {
              if ui_color_enabled; then printf '  '; ui_paint "1;33" "● 证书不可用"; printf '\n'; else printf '  已发现证书文件，但不能直接使用。\n'; fi
              ui_sub '已过期、尚未生效或配对异常 · 原副本不会被覆盖'
          elif [[ "$(certificate_automation_read "$domain")" = 'off 0 fixed' ]]; then
-             if ui_color_enabled; then printf '  '; ui_paint "1;33" "● 固定证书到期"; printf '\n'; else printf '  固定证书已到期或不可读取\n'; fi
-             ui_sub '自动续签保持关闭 · 到期前请手动处理'
+             if ui_color_enabled; then printf '  '; ui_paint "1;33" "● 固定证书已到期或无法读取"; printf '\n'; else printf '  固定证书已到期或不可读取\n'; fi
+             ui_sub '自动续签已关闭，请手动检查证书。'
          else
              if ui_color_enabled; then printf '  '; ui_paint "1;33" "● 等待签发"; printf '\n'; else printf '  正在等待签发\n'; fi
              ui_sub '目前没有可用证书（待签发/未发现）'
@@ -5523,7 +5528,7 @@ certificate_watch_domain() {
     printf '\n'
     ui_sub '证书通常在几十秒内签发；DNS 未生效或 80/443 不通时会一直等待（Caddy 会自动重试）。'
     ui_sub '回车 = 留在此页每 3 秒刷新　　r = 返回菜单（Caddy 和后台任务会继续申请）'
-    ui_read answer '请选择 > ' || return 0
+    ui_read answer '请选择：' || return 0
     [ -z "$answer" ] || return 0
     # 上面的状态里已经显示过这条原因；没变化就不再重复
     reason=$(certificate_failure_summary "$domain"); checked=$SECONDS
@@ -5535,7 +5540,7 @@ certificate_watch_domain() {
             certificate_automation_run || ui_warn '续签设置尚待后台重试，请查看详细信息。'
             if [ "$registered" = yes ]; then
                 if sync_certificates "$domain"; then printf '复制检查已完成，下面显示最终文件状态。\n'
-                else printf '证书已签发，但复制没有成功；原有文件保留，可在菜单重试同步。\n'; fi
+                else printf '证书已签发，但复制没有成功；原有文件保留，可在菜单里重试复制。\n'; fi
             fi
             certificate_ui_domain_status "$root" "$domain" "$registered" "$dest"
             return 0
@@ -5554,7 +5559,7 @@ certificate_watch_domain() {
         printf '\r  已等待 %s 秒，还在等待可用证书。输入 r 并回车可返回菜单。\n' "$elapsed"
         if [ "$elapsed" -ge 120 ]; then
             case "$reason" in ''|unreadable) ui_warn '已经等了两分钟还没签发。可另开终端运行 ecaddy logs 查看 Caddy 报的原因。' ;; esac
-            ui_read answer '回车继续等待，输入其它内容返回菜单：' || return 0
+            ui_read answer '回车继续等待，输入其他内容返回菜单：' || return 0
             [ -z "$answer" ] || return 0
             began=$SECONDS
         fi
@@ -5585,7 +5590,7 @@ certificate_main_summary() {
     if [ "$ready" = "$total" ]; then
         ui_sub "证书副本：$ready/$total 已复制到 $dest"
     else
-        _ui_block 33 '  ' '' "证书副本：$ready/$total 已复制，其余还在等待签发（证书管理 → 证书列表）"
+        _ui_block 33 '  ' '' "证书副本：$ready/$total 通过检查。其余请到菜单 5 → 1 查看。"
     fi
 }
 
@@ -5954,7 +5959,7 @@ script_update() (
     if [ "$EUID" = 0 ]; then certificate_controlled_path "$directory" || return 1; fi
     printf '\n将把 %s 更新为 %s。\n' "$SCRIPT_VERSION" "$remote_version"
     printf '会先备份当前脚本；你的反代配置、证书、目录登记和运行中的服务不会被修改。\n'
-    printf '更新成功后本次会话将结束，请重新运行脚本。确认更新？[y/yes，默认 n]：\n'
+    printf '更新成功后脚本会退出，请重新运行。\n确认更新？[y/N，回车取消]：\n'
     IFS= read -r answer || { printf '输入结束，已取消更新。\n'; return 0; }
     case "${answer,,}" in y|yes) ;; *) printf '已取消更新，当前脚本保持不变。\n'; return 0 ;; esac
     lock=$target.update.lock
@@ -6061,13 +6066,13 @@ ecaddy_help() {
 
   <你的域名>  访问者在浏览器里输入的地址，必须已解析到这台服务器。
               只写域名本身：app.example.com
-              不要写 http://、端口或路径（写了会提示，但不会猜）。
+              不带 http://、端口或路径。
   <后端>      真正提供内容的服务，也就是被反代的目标：
                 3000                     本机端口 → http://127.0.0.1:3000
                 localhost:3000           同上
-                192.168.1.10:8080        其它机器，未写协议按 http
+                192.168.1.10:8080        其他机器，未写协议按 http
                 http://192.168.1.10:8080
-                https://example.org      其它网站，用 HTTPS 连接
+                https://example.org      其他网站，用 HTTPS 连接
               不能带路径或参数（例如 https://example.org/app），这是 Caddy 的限制。
 
   该域名之前用 “ecaddy cert add” 单独申请过证书时，会直接沿用那张证书。
@@ -6093,7 +6098,7 @@ EOF
         cat <<'EOF'
 用法：ecaddy static <你的域名> <目录>
 打开这个目录里的文件。已经添加过就更换目录。
-点开头的文件（如 .git、.env）不会公开；不显示文件列表。
+不显示文件列表。隐藏文件（如 .env）不公开，/.well-known/ 下除外。
 例：ecaddy static www.example.com /var/www/site
 EOF
         ;;
@@ -6117,12 +6122,12 @@ EOF
 用法：ecaddy rm <你的域名> [--keep-cert | --delete-cert] [-y]
 
 删除反代、静态网站或跳转。
-  --keep-cert    保留证书：转为“仅证书”站点继续自动续签，以后再添加站点可直接用。
-                 只对用 ecaddy cert add / 续签设置管理过的域名有效。
-  --delete-cert  证书一起删除（等同之后再执行 ecaddy cert rm）。
+  --keep-cert    保留证书。设过续签的转为“仅证书”站点，沿用原设置。
+                 没设过续签的域名只保留证书文件，不再续签。
+  --delete-cert  同时删除证书，无法撤销。已复制的文件会保留。
   -y, --yes      不再询问确认。
-  不加选项时：交互询问；配合 -y 时，管理过续签的域名默认保留证书，其余只删站点
-  （Caddy 存储里的证书文件不动，Caddy 不会再续签它）。
+  不指定证书选项时会询问。加 -y 跳过询问，默认按 --keep-cert 处理。
+  即使只删除站点，站点里的手写配置也会一起删除。
 
 示例：
   ecaddy rm app.example.com
@@ -6154,24 +6159,24 @@ EOF
 用法：ecaddy cert <子命令> [参数]
 
 给反代过的域名 Caddy 会自动申请和续签证书，一般不用手动处理。
-下面的命令用于“只要证书”“删掉申请错的证书”“把证书复制给其它程序”等情况。
+下面的命令用于“只要证书”“删掉申请错的证书”“把证书复制给其他程序”等情况。
 
   ls                       证书列表：有效期、续签方式、复制状态
   add <域名> [--days N | --no-renew]
                            只申请证书，不配置反代。
-                           --days N    到期前 N 天自动续签（1-365，默认 30）
+                           --days N    计划提前 N 天续签（1-365，默认 30）
                            --no-renew  只签发一次，之后改用固定证书、不再续签
-                           前提：域名已解析到本机，80 或 443 端口能从公网访问。
-  rm <域名> [-y]           删除证书：占位站点、续签设置、复制登记、
-                           Caddy 存储里的证书文件一起清理。
+                           前提：域名指向这台服务器，公网能访问 80 或 443 端口。
+  rm <域名> [-y]           删除证书：占位站点、续签设置、复制登记，以及
+                           Caddy 里的证书和固定副本都会删除。已复制的文件会保留。
                            还有反代在用时，需要先删反代（或 ecaddy rm <域名> --delete-cert）。
-  renew <域名> --days N    开启自动续签，到期前 N 天续签
+  renew <域名> --days N    开启自动续签，计划提前 N 天续签
   renew <域名> --off       关闭自动续签（改用固定证书）
   wait <域名>              留在终端等待证书签发结果（仅终端交互时）
   dir <父目录>             设置复制目录：证书会复制到 <父目录>/<域名>/fullchain.pem、privkey.pem
-  copy <域名>              开启该域名的证书复制（需先设置复制目录）
-  uncopy <域名>            取消该域名的复制（已复制出去的文件保留）
-  sync [域名]              立即复制一次（不写域名则全部）
+  copy <域名>              开启自动复制，非交互运行时须先设复制目录
+  uncopy <域名>            停止自动复制（已复制出去的文件保留）
+  sync [域名]              立即复制一次（不写域名则复制所有已开启的域名）
   log <域名>               查看该域名的申请/复制记录
   info                     技术详情：证书路径与原始字段
 
@@ -6194,7 +6199,7 @@ EOF
 用法：ecaddy auth <你的域名> [--user <用户名>] [--off]
 给网站加访问密码：打开时要先输入用户名和密码。
   --user <用户名>   直接指定用户名
-  --off             取消访问密码
+  --off             取消访问密码，允许直接访问
 脚本里使用时，从标准输入读一行作为密码，并且必须写 --user：
   ecaddy auth app.example.com --user me < 密码文件
 EOF
@@ -6202,26 +6207,26 @@ EOF
     undo)
         cat <<'EOF'
 用法：ecaddy undo [-y]
-撤销最近一次添加、修改、删除或接管站点，或访问密码的改动。之后又改过配置的，不会撤销。
+只撤销上次站点或密码改动（含接管）。连证书一起删或后来改过配置，就无法撤销。
 EOF
         ;;
     doctor)
         cat <<'EOF'
 用法：ecaddy doctor
 检查 Caddy、反代、证书和后台任务有没有问题，并说明怎么处理。只检查，不改动任何东西。
-有问题时返回 1，没有问题返回 0。
+发现问题返回 1，否则返回 0。没检查的项目不计入问题。
 EOF
         ;;
     backup)
         cat <<'EOF'
 用法：ecaddy backup [文件]
-备份 Caddy 配置、反代登记、续签和复制设置。不含证书，恢复后 Caddy 会按需重新申请。
+备份配置和设置，可能含密码或私钥，请勿外传。不含证书库，恢复后按需重新申请证书。
 EOF
         ;;
     restore)
         cat <<'EOF'
 用法：ecaddy restore <备份文件> [-y]
-用备份替换现在的配置。恢复前会自动再备份一次，失败时退回原样。
+仅恢复自己的备份。先备份当前配置，再替换为备份中的配置。失败时尝试还原。
 EOF
         ;;
     status)
@@ -6291,13 +6296,13 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   info <你的域名>                查看一个站点的后端（或目录、网址）、密码、证书和复制状态
   adopt [你的域名]               把 Caddyfile 里手写的反代交给脚本管理；不写域名时只列出
   auth <你的域名>                给网站加访问密码，或用 --off 取消
-  undo                           撤销最近一次添加、修改、删除、接管或密码改动
+  undo                           撤销上次站点或密码改动，连证书一起删的除外
 
 静态网站和跳转：
   static <你的域名> <目录>       打开这个目录里的文件；已经添加过就更换目录
   redirect <你的域名> <网址>     访问时跳到这个网址；已经添加过就更换网址
 
-  <你的域名>  访问者在浏览器里输入的地址（已解析到本机），不带 http:// 和端口
+  <你的域名>  访客输入的域名，须指向这台服务器，不带 http:// 和端口
   <后端>      被反代的服务：3000（本机端口）、192.168.1.10:8080、https://example.org
 
 证书（Caddy 会为反代的域名自动申请和续签）：
@@ -6305,7 +6310,7 @@ ecaddy —— Caddy 反向代理与证书管理（easy_Caddy $SCRIPT_VERSION）
   cert add <域名>                只申请证书，不配置反代
   cert rm <域名>                 删除证书（申请错了或不再需要）
   cert renew <域名> --days N|--off   修改自动续签
-  cert -h                        更多：等待签发、复制给其它程序、日志
+  cert -h                        更多：等待签发、复制给其他程序、日志
 
 Caddy 服务：
   status                         服务状态
@@ -6317,8 +6322,8 @@ Caddy 服务：
 
 安装与维护：
   doctor                         体检：只检查，不改动，告诉你哪里有问题
-  backup [文件]                  备份配置和设置（不含证书）
-  restore <备份文件>             从备份恢复，失败时退回原样
+  backup [文件]                  备份配置，不含 Caddy 证书库，可能含私钥
+  restore <备份文件>             从备份恢复，失败时尝试还原
   install                        安装 Caddy（官方 APT 源）
   update [--check]               更新本脚本；--check 只检查不更新
   version                        显示版本
@@ -6665,7 +6670,7 @@ doctor_probe_dns() {
 
 doctor_probe_backend() { proxy_backend_status "$1"; }
 
-# doctor_probe_cert <域名>：ok、none、soon <天>、off <天>，其它情况为空
+# doctor_probe_cert <域名>：ok、none、soon <天>、off <天>，其他情况为空
 doctor_probe_cert() {
     local domain=$1 cert times expires=0 starts=0 end begin left limit rule code
     local -a choices=()
@@ -6808,7 +6813,7 @@ doctor_check_backends() {
     for i in "${!DOCTOR_UPSTREAMS[@]}"; do
         case "${results[i]}" in
             运行中|可达) ;;
-            未运行|不可达) clean=no; doctor_bad "${DOCTOR_DOMAINS[i]} 的后端没有响应：${DOCTOR_UPSTREAMS[i]}" '先确认这个服务在运行' ;;
+            未运行|不可达) clean=no; doctor_bad "${DOCTOR_DOMAINS[i]} 的后端没有响应：${DOCTOR_UPSTREAMS[i]}" '请检查后端服务是否启动、端口是否正确' ;;
             *) clean=no; doctor_skip "${DOCTOR_DOMAINS[i]} 的后端" ;;
         esac
     done
@@ -6906,9 +6911,9 @@ doctor() {
         doctor_check_copies
         doctor_check_worker
     fi
-    doctor_skip '外网能不能连进来（云厂商安全组、域名指向哪里），这台服务器自己判断不了。'
+    doctor_skip '能否从外网访问这台服务器。'$'\n''请用手机流量打开网站。如果打不开，'$'\n''请核对域名指向和云服务商的安全组。'
     printf '\n'
-    if [ "$DOCTOR_COUNT" = 0 ]; then _ui_block '' '  ' '' '没有发现问题。'
+    if [ "$DOCTOR_COUNT" = 0 ]; then _ui_block '' '  ' '' '已检查的项目中没有发现问题。'
     else _ui_block '' '  ' '' "发现 $DOCTOR_COUNT 个问题。"; return 1; fi
 }
 
@@ -6952,27 +6957,27 @@ certificate_worker_refresh
 UI_MENU=1
 while true; do
     show_menu
-    ui_read opt '请输入选项: ' || break
+    ui_read opt '请选择：' || break
     case "$opt" in
         1) ui_page '添加反向代理'; caddy_require_installed && proxy_add_wizard ;;
         2) proxy_browse_menu || break; continue ;;
-        3) ui_page '修改反向代理'; proxy_edit_wizard ;;
+        3) ui_page '更换反代后端'; proxy_edit_wizard ;;
         4) ui_page '删除反向代理'; delete_reverse_proxy ;;
         5) certificate_menu; continue ;;
         6) ui_page 'Caddy 服务状态'; show_caddy_status ;;
         7) ui_page '重启 Caddy'; restart_caddy ;;
         8) logs_menu; continue ;;
-        9) ui_page '手动编辑 Caddyfile'; manual_edit_caddyfile ;;
+        9) ui_page '编辑 Caddyfile'; manual_edit_caddyfile ;;
         10) ui_page '安装 Caddy'
             if check_caddy_installed; then printf 'Caddy 已安装，无需重复安装。\n'
             else install_caddy; fi ;;
-        11) ui_page '依赖检测与安装'; dependency_install_menu ;;
-        12) ui_page '日志轮转设置'; log_rotation_menu ;;
-        13) ui_page '检查 / 更新脚本'
+        11) ui_page '检查并安装依赖'; dependency_install_menu ;;
+        12) ui_page '设置日志轮转'; log_rotation_menu ;;
+        13) ui_page '检查并更新脚本'
             script_update apply; update_result=$?
             if [ "$update_result" = 10 ]; then exit 0; fi ;;
         14) ui_page '卸载 Caddy'; remove_caddy ;;
-        15) ui_page '依赖卸载'; dependency_uninstall_menu ;;
+        15) ui_page '卸载依赖'; dependency_uninstall_menu ;;
         16) ui_page '体检'; doctor ;;
         17) backup_menu || break; continue ;;
         18) ui_page '撤销上次改动'; undo_last ;;

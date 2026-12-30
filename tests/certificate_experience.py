@@ -295,7 +295,7 @@ def main():
                             break
                 assert marker.encode() in buf,buf.decode('utf-8','replace')
             try:
-                until('请选择 > ')
+                until('请选择：')
                 if action=='return':
                     os.write(master,b'\n');until('还在等待可用证书');os.write(master,b'r\n')
                 else:os.write(master,b'\x04')

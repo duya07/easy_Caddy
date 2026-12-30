@@ -642,7 +642,7 @@ def interfaces(c):
 
 def cli_unknown(c):
     result = c.execute(['bash', c.product, '--not-a-real-command'])
-    c.require(result.returncode != 0 and '请输入选项' not in result.stdout, 'unknown CLI argument must return nonzero without menu')
+    c.require(result.returncode != 0 and '请选择：' not in result.stdout, 'unknown CLI argument must return nonzero without menu')
     unchanged(c)
     no_worker(c)
 
@@ -828,7 +828,7 @@ def registration_scope(c, cli=False):
     c.state_fixture()
     result = c.execute(['bash', c.product, '--sync-certificates', DOMAIN]) if cli else c.invoke('sync_certificates', OTHER)
     if cli:
-        c.require(result.returncode == 0 and '请输入选项' not in result.stdout, 'sync CLI must finish without menu/stdin/installation')
+        c.require(result.returncode == 0 and '请选择：' not in result.stdout, 'sync CLI must finish without menu/stdin/installation')
         c.assert_pair(expected)
     else:
         c.require(result.returncode != 0 or not (c.dest / OTHER).exists(), 'explicit domain sync exported an unregistered domain')
@@ -1127,7 +1127,7 @@ def worker(c):
     # Initial foreground process is gone and original source no longer exists.
     snapshot = c.worker / 'easyCaddy.sh'
     first = c.execute(['bash', snapshot, '--sync-certificates'])
-    c.require(first.returncode == 0 and '请输入选项' not in first.stdout, 'worker snapshot cannot sync in independent process after original exit/removal')
+    c.require(first.returncode == 0 and '请选择：' not in first.stdout, 'worker snapshot cannot sync in independent process after original exit/removal')
     c.assert_pair()
     renewed = c.source('renewed')
     second = c.execute(['bash', snapshot, '--sync-certificates', DOMAIN])

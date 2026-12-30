@@ -114,7 +114,7 @@ esac
         attrs=termios.tcgetattr(slave);attrs[3]|=termios.ECHO;termios.tcsetattr(slave,termios.TCSANOW,attrs)
         watch=subprocess.Popen(['/bin/bash','-c','source "$1"; certificate_watch_domain alpha.test','_',str(script)],env=env,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
         os.close(slave);slave=None
-        read_until('请选择 > ')
+        read_until('请选择：')
         os.write(master,b'\n')
         read_until('还在等待可用证书')
         for s in sockets:s.close()

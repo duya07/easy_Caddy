@@ -385,7 +385,7 @@ def install_failures(c):
         c.env['FAULT'] = fault
         # Main menu 10, then 0: the menu must survive the failure.
         p = c.execute(['/bin/bash', c.suite.script], '10\n0\n')
-        check('! 安装没有完成：' in p.stdout and '  网络正常后重新运行安装即可，不会影响已有配置。' in p.stdout, fault, p)
+        check('，站点配置未改。\n' in p.stdout and '  请先看上面的报错。如果是网络问题，\n  等这台服务器能正常上网后再安装。\n' in p.stdout, fault, p)
         check(p.returncode == 0 and '退出脚本。' in p.stdout and 'Caddy 安装成功' not in p.stdout, fault, p)
         if fault not in ['update2', 'caddy', 'missing']:
             check(keyring.read_text() == 'OLD KEY' and listing.read_text() == 'OLD LIST', fault, 'partial files installed')
@@ -398,14 +398,14 @@ def install_missing_packages(c):
     """Retrying cannot help when the package source itself no longer has the files."""
     package_tools(c)
     without_caddy(c)
-    retry = '  网络正常后重新运行安装即可，不会影响已有配置。\n'
-    advice = ('  软件源里找不到需要的文件：{}\n  常见原因是系统版本已停止维护，软件源搬走了；只重试没有用。\n'
-              '  请换成可用的软件源，或升级系统后再安装。已有配置不受影响。\n')
-    clock = ('  软件源的文件显示还没生效，多半是这台服务器的时间慢了。\n'
-             '  先用 date 查看时间，校准后重新运行安装。已有配置不受影响。\n')
+    retry = '  请先看上面的报错。如果是网络问题，\n  等这台服务器能正常上网后再安装。\n'
+    advice = ('  软件源 {} 找不到所需文件。\n  系统可能已停止维护，或软件源换了地址。\n'
+              '  反复重试未必有用，可换软件源或升级系统。\n')
+    clock = ('  软件源的文件还没到生效时间。\n  这台服务器的时间很可能慢了。\n'
+             '  请用 date 核对时间，校准后再安装。\n')
     # apt says the same thing for an abandoned source and for a clock that runs fast, so name both.
-    expired = ('  软件源的文件已过期：{}\n  先用 date 查看时间；时间不对就校准后重新运行安装。\n'
-               '  时间没错，就是系统版本停止维护了，请更换软件源或升级系统。\n  已有配置不受影响。\n')
+    expired = ('  软件源 {} 的文件已过期。\n  请用 date 核对时间。快了就校准后再试。\n'
+               '  如果时间没错，可能是系统版本停止维护，\n  或软件源换了地址。\n')
     for error, host in [
             ('E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/j/jq/jq_1.6_amd64.deb  404  Not Found [IP: 192.0.2.1 80]', 'deb.debian.org'),
             ('E: Failed to fetch https://user:secret@mirror.example.com:8443/debian/pool/x.deb  404  Not Found', 'mirror.example.com:8443'),
@@ -437,10 +437,10 @@ def install_missing_packages(c):
         for step in ['update', 'install -y debian-keyring']:
             c.tool('apt-get', 'echo "normal output"\ncase "$*" in "' + step + '"*) cat -- "$UX_ROOT/apt.err" >&2; exit 100;; esac')
             p = c.cli('install')
-            check(p.returncode == 1 and '! 安装没有完成：' in p.stdout and 'normal output' in p.stdout, step, p)
+            check(p.returncode == 1 and '失败，站点配置未改。\n' in p.stdout and 'normal output' in p.stdout, step, p)
             check(error in p.stderr and 'secret' not in p.stdout, 'the original error stays visible', p)
             expected = host.format('old.example.com') if host in (clock, expired) else advice.format(host) if host else retry
-            shown = [x for x in [retry, clock, '软件源的文件已过期', '软件源里找不到需要的文件'] if x in p.stdout]
+            shown = [x for x in [retry, clock, '的文件已过期。', '找不到所需文件。'] if x in p.stdout]
             check(expected in p.stdout and len(shown) == 1, step, error, p)
     # Only Chinese and English wording is known, so apt is asked for English in any other language.
     c.tool('apt-get', 'printf "%s|%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$UX_ROOT/lang.trace"; exit 100')
@@ -458,11 +458,11 @@ def install_missing_packages(c):
     c.tool('apt-get', 'echo "W: http://old.example.com/x  404  Not Found" >&2')
     c.env['FAULT'] = 'key-download'
     p = c.cli('install')
-    check(p.returncode == 1 and '下载 Caddy 软件源密钥' in p.stdout and retry in p.stdout, p)
+    check(p.returncode == 1 and '! Caddy 软件源密钥下载失败，站点配置未改。\n' in p.stdout and retry in p.stdout, p)
 
 
-CONFIRM = ['! 将要执行：', '· 卸载 Caddy，所有站点立即停止访问', '· 删除 Caddy 申请的全部证书；重装并重新添加站点后才会重新申请',
-           '· 删除反代登记、续签和复制设置、脚本的两个后台任务', '保留：ecaddy 命令、已经复制出去的证书']
+CONFIRM = ['! 卸载 Caddy 后，所有站点会立即停用。', '以下内容会被删除：', '· Caddy 申请的全部证书。重装后，\n    要重新添加站点才会再次申请证书。',
+           '· 反代登记、续签和复制设置，\n    以及脚本的两个后台任务', '保留：ecaddy 命令、已经复制出去的证书']
 
 
 def installed_state(c):
@@ -518,11 +518,11 @@ def uninstall_complete(c):
     only_fixture_caddy(c)
     p = c.call('remove_caddy', 'yes\n')
     check(p.returncode == 0, p)
-    for line in CONFIRM + ['· 删除 ' + str(c.root / 'config') + '（含手写配置和历史备份）']:
+    for line in CONFIRM + ['· ' + str(c.root / 'config') + '（含手写配置和历史备份）']:
         check('  ' + line + '\n' in p.stdout, line, p.stdout)
     check(len(backups(c)) == 1, backups(c))
     backup = backups(c)[0]
-    check('  会先备份配置（不含证书）到 ' + str(backup) + '\n' in p.stdout, p.stdout)
+    check('  卸载前会备份配置，不含 Caddy 证书库。\n  备份可能含密码或私钥，请勿外传。\n  备份文件：\n  ' + str(backup) + '\n' in p.stdout, p.stdout)
     check('  ✓ Caddy 已卸载。配置备份：' + str(backup) + '\n  备份里可能有密码或私钥，不要发给别人。' in p.stdout, p.stdout)
     check(backup.name.startswith('easy-caddy-backup-') and backup.stat().st_mode & 0o777 == 0o600 and backup.stat().st_uid == 0, 'mode')
     trace = order(c)
@@ -614,16 +614,16 @@ def copy_menu(c):
     c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
     # Domain, then only the directory: no y/N question in between.
     p = menu(c, '5\n7\nalpha.test\n' + str(c.root / 'export') + '\n0\n0\n')
-    check(p.returncode == 0 and '复制一份给其它程序用吗' not in p.stdout, p)
+    check(p.returncode == 0 and '要复制证书和私钥给其他程序吗' not in p.stdout, p)
     check(domains(c) == ['alpha.test'] and (c.root / 'export/alpha.test/fullchain.pem').read_bytes() == cert.read_bytes(), p)
     check((c.root / 'units/easy-caddy-cert-sync.timer').exists(), 'timer')
     # Already enabled: one more sync, target shown, never cancelled whatever follows.
     renewed = c.certificate('alpha.test', 80).read_bytes()
     p = menu(c, '5\n7\nalpha.test\n\n\n0\n0\n')
-    check('alpha.test 已经开启复制，不用重复设置。' in p.stdout and str(c.root / 'export/alpha.test') in p.stdout, p)
+    check('alpha.test 已经开启自动复制，不用重复设置。' in p.stdout and str(c.root / 'export/alpha.test') in p.stdout, p)
     check(domains(c) == ['alpha.test'] and (c.root / 'export/alpha.test/fullchain.pem').read_bytes() == renewed, p)
     p = menu(c, '5\n8\nalpha.test\n0\n0\n')
-    check(domains(c) == [] and '复制登记已取消' in p.stdout, p)
+    check(domains(c) == [] and '已停止为 alpha.test 自动复制证书。已复制的文件会保留。' in p.stdout, p)
 
 
 def copy_command(c):
@@ -633,23 +633,23 @@ def copy_command(c):
     check(not domains(c), 'registered without directory')
     copying(c)
     p = c.cli('cert', 'copy', 'alpha.test')
-    check(p.returncode == 0 and p.stdout.endswith('已开启 alpha.test 的证书复制；证书签发或续签后会自动更新副本。\n'), p)
+    check(p.returncode == 0 and p.stdout.endswith('已开启 alpha.test 的自动复制，签发或续签后会更新证书和私钥副本。\n'), p)
     p = c.cli('cert', 'copy', 'alpha.test')
-    check(p.returncode == 0 and 'alpha.test 已经开启复制，不用重复设置。' in p.stdout and domains(c) == ['alpha.test'], p)
+    check(p.returncode == 0 and 'alpha.test 已经开启自动复制，不用重复设置。' in p.stdout and domains(c) == ['alpha.test'], p)
     check(c.cli('cert', 'uncopy', 'alpha.test').returncode == 0 and domains(c) == [], 'uncopy')
 
 
 def request_keeps_copy(c):
     copying(c, 'alpha.test')
     p = menu(c, '5\n3\nalpha.test\n\n\n0\n0\n')
-    check('复制一份给其它程序用吗' not in p.stdout and 'alpha.test {' in c.config.read_text(), p)
+    check('要复制证书和私钥给其他程序吗' not in p.stdout and 'alpha.test {' in c.config.read_text(), p)
     check(domains(c) == ['alpha.test'], domains(c))
     # A domain that is not registered is still asked, and Enter means no.
     p = menu(c, '5\n3\nbeta.test\n\n\n\n0\n0\n')
-    check('复制一份给其它程序用吗' in p.stdout and domains(c) == ['alpha.test'], p)
+    check('要复制证书和私钥给其他程序吗' in p.stdout and domains(c) == ['alpha.test'], p)
 
 
-CONFIRM_ADD, CONFIRM_EDIT = '确认添加？[Y/n，回车=添加]：', '确认修改？[Y/n，回车=修改]：'
+CONFIRM_ADD, CONFIRM_EDIT = '回车添加，输入 n 取消：', '回车修改，输入 n 取消：'
 
 
 def add_flow(c):
@@ -659,9 +659,9 @@ def add_flow(c):
         check(p.returncode == 1 and CONFIRM_ADD in p.stdout and text in p.stdout, p)
         check(c.config.read_bytes() == before and c.registry.read_text() == '', 'changed after cancelling')
     p = c.call('proxy_wizard any', 'alpha.test\n18080\n\n')
-    check(p.returncode == 0 and '复制一份给其它程序用吗' not in p.stdout, p)
-    check(p.stdout.index('将要生效') < p.stdout.index(CONFIRM_ADD) < p.stdout.index('配置成功'), p.stdout)
-    check('  要把证书给其它程序用：证书管理 → 7。\n' in p.stdout, p.stdout)
+    check(p.returncode == 0 and '要复制证书和私钥给其他程序吗' not in p.stdout, p)
+    check(p.stdout.index('请核对以下地址') < p.stdout.index(CONFIRM_ADD) < p.stdout.index('配置成功'), p.stdout)
+    check('  要把证书给其他程序用：证书管理 → 7。\n' in p.stdout, p.stdout)
     check(c.registry.read_text() == 'alpha.test -> http://127.0.0.1:18080\n' and not domains(c), 'registry')
 
 
@@ -747,14 +747,14 @@ def narrow_menu(c):
     c.registry.write_text('alpha.test -> http://127.0.0.1:18080\n')
     copying(c, 'alpha.test')
     c.tool('stty', 'echo x >> "$UX_ROOT/stty.trace"; exec /usr/bin/stty "$@"')
-    ask = '请输入选项: '
-    code, text = c.terminal(['/bin/bash', c.suite.script], [(ask, '6\n'), ('按回车返回', '\n', (40, 100)), (ask, '0\n')], size=(40, 44))
+    ask = '请选择：'
+    code, text = c.terminal(['/bin/bash', c.suite.script], [(ask, '6\n'), ('按回车返回', '\n', (40, 100)), (ask, '0\n')], size=(40, 42))
     first, second = text.split('Caddy 服务状态')[0], text.split('按回车返回')[1]
     lines = first.split('\n')
-    check(code == 0 and all(columns(x) <= 44 for x in lines), [x for x in lines if columns(x) > 44])
-    status = next(i for i, x in enumerate(lines) if '反代 1 个' in x)
+    check(code == 0 and all(columns(x) <= 42 for x in lines), [x for x in lines if columns(x) > 42])
+    status = next(i for i, x in enumerate(lines) if '反代 1' in x)
     check('脚本版本' not in lines[status] and lines[status + 1].startswith('  脚本版本：'), lines[status:status + 2])
-    check(any('反代 1 个   脚本版本：' in x for x in second.split('\n')) and '─' * 62 in second, 'resized page', second)
+    check(any('反代 1   脚本版本：' in x for x in second.split('\n')) and '─' * 62 in second, 'resized page', second)
     check(len((c.root / 'stty.trace').read_text().split()) <= 3, 'width read more than once per page')
 
 
@@ -809,7 +809,7 @@ def domain_selection(c):
 
 def backend_hint(c):
     p = c.call('proxy_show_plan alpha.test http://127.0.0.1:1')
-    check('! 本机端口 1 现在没有服务在监听；可以先保存，后端启动后就能访问。' in p.stdout, p.stdout)
+    check('  ! 没检测到有程序在用本机端口 1。\n    可以先保存，稍后再启动后端。\n' in p.stdout, p.stdout)
 
 
 HELP = {'status': '用法：ecaddy status\n查看 Caddy 是否在运行，以及最近几行日志。\n',
@@ -872,8 +872,8 @@ def noise(domain='alpha.test'):
 
 REASONS = {
     'dns': ('域名还没有解析', '到域名商添加 A 记录，指向这台服务器的公网 IP。'),
-    'connection': ('外面连不上这台服务器的 80 或 443 端口', '检查云厂商安全组和本机防火墙，放行 TCP 80 和 443。'),
-    'unauthorized': ('验证请求到了别的机器或代理', '确认域名指向这台服务器；有 AAAA 记录也要一起核对。用了 Cloudflare 小黄云的，先改成“仅 DNS”再等签发。'),
+    'connection': ('外面连不上这台服务器的 80 或 443 端口', '请检查云服务商的安全组和这台服务器的防火墙，放行 TCP 80 和 443。'),
+    'unauthorized': ('验证请求可能到了其他服务器或代理', '确认域名指向这台服务器；有 AAAA 记录也要一起核对。用了 Cloudflare 小黄云的，先改成“仅 DNS”再等签发。'),
     'rate': ('申请次数太多，CA 暂时不再受理', '不要反复删除重申。Caddy 稍后会自动再试。'),
     'rate-until': ('申请次数太多，CA 暂时不再受理', '不要反复删除重申。2026-12-30 08:15 UTC 之后会自动再试。'),
     'caa': ('域名的 CAA 记录不允许这个 CA 签发', '到域名商修改或删除 CAA 记录。'),
@@ -958,8 +958,8 @@ def failure_display(c):
     check((c.root / 'journal.trace').read_text() == '-u caddy -o cat -n 3000\n', 'one read for the whole list')
     code, text = c.terminal(['/bin/bash', c.suite.script, 'cert', 'ls'], size=(40, 100))
     check(title + '  ' + REASONS['dns'][1] + '\n  改好后不用重新添加，Caddy 会自动重试。\n' in text, text)
-    code, text = c.terminal(['/bin/bash', c.suite.script], [('请输入选项: ', '5\n'), ('请选择 > ', '1\n'), ('请输入编号 (0 返回): ', '1\n'),
-                            ('按回车返回', '\n'), ('请输入编号 (0 返回): ', '0\n'), ('请选择 > ', '0\n'), ('请输入选项: ', '0\n')], size=(50, 100))
+    code, text = c.terminal(['/bin/bash', c.suite.script], [('请选择：', '5\n'), ('请选择：', '1\n'), ('请输入编号 (0 返回): ', '1\n'),
+                            ('按回车返回', '\n'), ('请输入编号 (0 返回): ', '0\n'), ('请选择：', '0\n'), ('请选择：', '0\n')], size=(50, 100))
     check(title in text and REASONS['dns'][1] in text, 'details page', text)
     (c.root / 'journal-fails').write_text('')
     p = c.cli('cert', 'ls')
@@ -972,7 +972,7 @@ def failure_watch(c):
     wait, hint = '还在等待可用证书', '可另开终端运行 ecaddy logs'
     # Each refresh advances the clock by 10 seconds, so 13 refreshes pass the two-minute mark.
     clock = 'unset SECONDS; SECONDS=0; ui_measure() { UI_COLS=100; SECONDS=$((SECONDS+10)); }; certificate_watch_domain alpha.test'
-    steps = [('请选择 > ', '\n')] + [(wait, 'x\n')] * 11 + [('回车继续等待', '\n'), (wait, 'r\n')]
+    steps = [('请选择：', '\n')] + [(wait, 'x\n')] * 11 + [('回车继续等待', '\n'), (wait, 'r\n')]
     journal(c, challenge('dns', 'NXDOMAIN'))
     code, text = c.terminal_call(clock, steps)
     check(code == 0 and text.count('证书没有签发：') == 1 and hint not in text, 'same reason repeated or hint shown', text)
@@ -1003,7 +1003,7 @@ def add_site(c, domain='alpha.test', port=18080):
 
 
 def delete_choices(c):
-    for state, note in [(None, '证书文件留着，但不再续签'), ('on', '证书继续自动续签'), ('off', '证书保留，自动续签仍是关闭的')]:
+    for state, note in [(None, '证书文件留着，但不再续签'), ('on', '保留证书，继续自动续签'), ('off', '证书保留，自动续签仍是关闭的')]:
         for answer in ['1', ' 1 ', '2']:
             cert = c.certificate('alpha.test')
             add_site(c)
@@ -1017,7 +1017,7 @@ def delete_choices(c):
             p = c.cli('rm', 'alpha.test', stdin=answer + '\n')
             check(p.returncode == 0 and c.registry.read_text() == '', state, answer, p)
             check(re.search('^    1  只删反代 +' + note + '$', p.stdout, re.M) and
-                  re.search('^    2  连证书一起删 +同时清理 Caddy 里的证书文件$', p.stdout, re.M) and '  › 请选择：' in p.stdout, p.stdout)
+                  re.search('^    2  连证书一起删\n       无法撤销。会删除证书和续签设置。\n       自动复制会停止，已复制的文件会保留。$', p.stdout, re.M) and '  › 选 1 或 2 立即删除，回车取消：' in p.stdout, p.stdout)
             check('确定删除' not in p.stdout, 'asked twice')
             config = c.config.read_text()
             if answer == '2':
@@ -1042,7 +1042,7 @@ def delete_options(c):
 def site_info(c):
     add_site(c, port=1)
     p = c.cli('info', 'alpha.test')
-    check(p.returncode == 0 and p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  正在等待签发\n  复制  未开启\n  密码  未设置\n', p)
+    check(p.returncode == 0 and p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  正在等待签发\n  证书复制  未开启\n  访问密码  未设置\n', p)
     journal(c, challenge('dns', 'NXDOMAIN'))
     # One site was asked for, so the advice belongs here even without a terminal.
     check('  ! 证书没有签发：域名还没有解析（3 分钟前）\n  ' + REASONS['dns'][1] + '\n  改好后不用重新添加，Caddy 会自动重试。\n' in c.cli('info', 'ALPHA.test').stdout, 'reason')
@@ -1051,7 +1051,7 @@ def site_info(c):
     p = c.cli('info', 'alpha.test')
     # A certificate issued this very second still has all 54 days.
     p.stdout = p.stdout.replace('还剩 54 天', '还剩 53 天')
-    check(p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  复制  ' + str(c.root / 'export/alpha.test') + '\n  密码  未设置\n', p)
+    check(p.stdout == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  证书复制  ' + str(c.root / 'export/alpha.test') + '\n  访问密码  未设置\n', p)
     c.config.write_text(c.config.read_text() + 'hand.test {\n    reverse_proxy 127.0.0.1:1\n}\n')
     for domain in ['missing.test', 'hand.test']:
         p = c.cli('info', domain)
@@ -1065,24 +1065,24 @@ def site_page(c):
         add_site(c, domain, index + 1)
     c.certificate('alpha.test', 54)
     (c.root / 'journal').write_text('alpha.test log line\n')
-    top, listing, page, back = '请输入选项: ', '输入编号管理，回车返回：', '请选择：', '按回车返回'
+    top, listing, page, back = '请选择：', '输入编号管理，回车返回：', '请选择：', '按回车返回'
     code, text = c.terminal(['/bin/bash', c.suite.script], [
         (top, '2\n'), (listing, '9\n'), ('请输入 1-2 之间的编号', ''), (listing, '1\n'),
         (page, '1\n'), ('后端地址：', '3\n'), (CONFIRM_EDIT, '\n'), (back, '\n'),
         (page, '4\n'), ('alpha.test log line', ''), (back, '\n'),
-        (page, '3\n'), ('开启复制', ''), (page, '2\n'), ('请输入证书父目录', str(c.root / 'export') + '\n'), (back, '\n'),
-        (page, '3\n'), ('取消复制', ''), (page, '0\n'),
+        (page, '3\n'), ('开启自动复制', ''), (page, '2\n'), ('请输入证书父目录', str(c.root / 'export') + '\n'), (back, '\n'),
+        (page, '3\n'), ('停止自动复制', ''), (page, '0\n'),
         (page, '3\n'), (page, '1\n'), ('自动续签吗', '\n'), ('提前多少天', '20\n'), (back, '\n'),
-        (page, '5\n'), (page, '0\n'), (back, '\n'),
-        (page, '5\n'), (page, '2\n'), (back, '\n'), (listing, '\n'), (top, '0\n')], size=(60, 100), timeout=60)
+        (page, '5\n'), ('回车取消：', '0\n'), (back, '\n'),
+        (page, '5\n'), ('回车取消：', '2\n'), (back, '\n'), (listing, '\n'), (top, '0\n')], size=(60, 100), timeout=60)
     check(code == 0, text)
     pages = [x for x in text.split('  1  更换后端')[:-1]]
     first = '\n'.join(pages[0].rstrip().split('\n')[-4:]).replace('还剩 54 天', '还剩 53 天')
-    check(first == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  复制  未开启\n  密码  未设置', first)
-    check('  后端  http://127.0.0.1:3  ' in pages[1] and '  复制  ' + str(c.root / 'export/alpha.test') in pages[3], 'refreshed after each action')
+    check(first == '  后端  http://127.0.0.1:1  ○ 未运行\n  证书  有效，还剩 53 天\n  证书复制  未开启\n  访问密码  未设置', first)
+    check('  后端  http://127.0.0.1:3  ' in pages[1] and '  证书复制  ' + str(c.root / 'export/alpha.test') in pages[3], 'refreshed after each action')
     menu_text = text.split('  1  更换后端')[1].split('请选择')[0]
     check(re.match(r'\n    2  访问密码 +未设置\n    3  证书设置 +续签 / 复制\n    4  查看日志\n    5  删除站点\n    0  返回\n', menu_text), menu_text)
-    after = text.split('反向代理删除成功')[1].split(listing)[0].split('查看反向代理')
+    after = text.split('反向代理删除成功')[1].split(listing)[0].split('管理站点')
     check(len(after) == 2 and 'https://beta.test' in after[1] and 'https://alpha.test' not in after[1], 'back to the list after deleting', after)
     check(c.registry.read_text() == 'beta.test -> http://127.0.0.1:2\n' and domains(c) == [], 'state')
 
@@ -1162,8 +1162,8 @@ def upgrade_from_110(c):
     p = c.cli('cert', 'ls')
     check(p.returncode == 0 and all(x in p.stdout for x in ['plain.test', 'on.test', 'fixed.test', 'only.test', 'waiting.test']), p)
     p = c.cli('info', 'on.test')
-    check(p.returncode == 0 and '  复制  ' + str(c.root / 'export/on.test') + '\n' in p.stdout, p)
-    check('  复制  未开启\n' in c.cli('info', 'fixed.test').stdout, 'not copied')
+    check(p.returncode == 0 and '  证书复制  ' + str(c.root / 'export/on.test') + '\n' in p.stdout, p)
+    check('  证书复制  未开启\n' in c.cli('info', 'fixed.test').stdout, 'not copied')
     p = c.cli('cert', 'sync')
     check(p.returncode == 0 and (c.root / 'export/on.test/fullchain.pem').read_bytes() == certs['on.test'].read_bytes(), p)
     check(c.cli('--certificate-maintenance').returncode == 0, 'maintenance')
@@ -1182,7 +1182,7 @@ def upgrade_from_110(c):
           'easy-caddy-fixed/waiting.test' in c.config.read_text(), p)
     check(c.cli('cert', 'uncopy', 'plain.test').returncode == 0 and domains(c) == ['on.test'], 'uncopy')
     p = c.cli('rm', 'on.test', stdin='1\n')
-    check(p.returncode == 0 and '证书继续自动续签' in p.stdout and 'on.test {' in c.config.read_text() and certs['on.test'].exists(), p)
+    check(p.returncode == 0 and '保留证书，继续自动续签' in p.stdout and 'on.test {' in c.config.read_text() and certs['on.test'].exists(), p)
     p = c.cli('cert', 'rm', 'on.test', '-y')
     check(p.returncode == 0 and 'on.test {' not in c.config.read_text().split('\n') and not certs['on.test'].exists() and domains(c) == [], p)
 
